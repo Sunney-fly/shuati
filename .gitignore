@@ -1,2 +1,18 @@
+# build outputs
+android/build/
+android/app/build/
+android/.gradle/
+android/local.properties
+*.apk
+*.aab
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# logs & temp
+*.log
 __pycache__/
 node_modules/

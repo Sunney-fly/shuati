@@ -1,0 +1,404 @@
+package com.nanmount.shuati;
+
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.util.Log;
+import android.view.ViewGroup;
+import android.webkit.ConsoleMessage;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import android.os.Handler;
+import android.os.Looper;
+import android.webkit.JavascriptInterface;
+import androidx.core.content.FileProvider;
+
+/**
+ * 刷题 WebView 壳。
+ *
+ * 页面来源二选一（改 LOCAL_ORIGIN 一处即可）：
+ *  - LOCAL_ORIGIN = true  : https://appassets.androidplatform.net/ ，由 shouldInterceptRequest
+ *                           直接把 assets/ 里的字节喂给 WebView。origin 是真 https，
+ *                           于是 IndexedDB / fetch('mock-qbank.jsonl') / Service Worker
+ *                           全部和桌面浏览器里表现一致 —— 首次打开自动灌入示例题库。
+ *  - LOCAL_ORIGIN = false : file:///android_asset/index.html 直载。功能也能跑，
+ *                           但 file:// 下 fetch 被拦，示例题库不会自动载入，必须走「导入题库」。
+ *
+ * 只用 framework API，不引 androidx / AppCompat / Material / Kotlin。
+ */
+public class MainActivity extends Activity {
+
+    private static final String TAG = "Shuati";
+
+    /** true = 走 https://appassets.androidplatform.net/ 虚拟站点；false = 走 file:// 直载。 */
+    private static final boolean LOCAL_ORIGIN = true;
+
+    private static final String ASSET_HOST = "appassets.androidplatform.net";
+    private static final String ASSET_ORIGIN = "https://" + ASSET_HOST;
+    private static final String FILE_ENTRY = "file:///android_asset/index.html";
+
+    private static final int REQ_FILE_CHOOSER = 1001;
+
+    private WebView webView;
+    private ValueCallback<Uri[]> filePathCallback;
+    /* 2026-12-09：App 内自动更新 —— 后台线程下载 APK，主线程装 */
+    private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        webView = new WebView(this);
+        webView.setLayoutParams(new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        webView.setBackgroundColor(0xFFFFFFFF);
+        setContentView(webView);
+
+        WebSettings s = webView.getSettings();
+        // 页面本身是 JS 单文件应用
+        s.setJavaScriptEnabled(true);
+        // localStorage / sessionStorage；IndexedDB 也依赖 WebView 的存储域开启
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        // 本地页面要能读 assets，也要能读用户通过文件选择器给的 content://
+        s.setAllowFileAccess(true);
+        s.setAllowContentAccess(true);
+        s.setAllowFileAccessFromFileURLs(true);
+        s.setAllowUniversalAccessFromFileURLs(true);
+        // 后续要从服务器拉题库：允许 https，且允许 https 页面发起的 http 混合请求
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        s.setJavaScriptCanOpenWindowsAutomatically(true);
+        s.setSupportZoom(false);
+        s.setBuiltInZoomControls(false);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        s.setMediaPlaybackRequiresUserGesture(false);
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (!LOCAL_ORIGIN) return null;
+                Uri url = request.getUrl();
+                if (url == null || !ASSET_HOST.equals(url.getHost())) return null;
+                return serveAsset(url.getPath(), request.getRequestHeaders());
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                // 应用是自包含的：站内（含 hash 路由）一律放行；
+                // 只有明显的外链才丢给系统，避免把 WebView 顶掉。
+                Uri u = request.getUrl();
+                if (u == null) return false;
+                String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
+                if (LOCAL_ORIGIN && (scheme.equals("http") || scheme.equals("https"))
+                        && !ASSET_HOST.equals(u.getHost())) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, u));
+                        return true;
+                    } catch (ActivityNotFoundException ignore) {
+                        return false;
+                    }
+                }
+                if (!scheme.equals("http") && !scheme.equals("https")
+                        && !scheme.equals("file") && !scheme.equals("about")
+                        && !scheme.equals("javascript") && !scheme.equals("data")
+                        && !scheme.equals("blob")) {
+                    return true; // tel: / mailto: / intent: 之类直接吞掉
+                }
+                return false;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                // 只读探针：把 origin / IndexedDB 条数记到 logcat，供 adb 侧验收
+                view.evaluateJavascript("(function(){"
+                        + "var P=function(m){console.log('PROBE '+m)};"
+                        + "P('proto='+location.protocol+' host='+location.host);"
+                        + "try{var r=indexedDB.open('shuati',1);"
+                        + "r.onerror=function(){P('idb=ERR '+(r.error&&r.error.name))};"
+                        + "r.onsuccess=function(){var db=r.result;"
+                        + "var t=['questions','records','days','meta'],o=[],left=t.length,done=false;"
+                        + "var fin=function(){if(left===0&&!done){done=true;P('idb='+o.join(','))}};"
+                        + "t.forEach(function(n,i){try{var q=db.transaction(n,'readonly').objectStore(n).count();"
+                        + "q.onsuccess=function(){o[i]=n+'='+q.result;if(--left===0)fin()};"
+                        + "q.onerror=function(){o[i]=n+'=ERR';if(--left===0)fin()};"
+                        + "}catch(e){o[i]=n+'=ex';if(--left===0)fin()}});"
+                        + "};"
+                        + "}catch(e){P('idb=throw '+e.message)}})()", null);
+            }
+        });
+
+        // 2026-12-09：把更新桥暴露给页面，JS 里用 window.AppUpdater.install(url)
+        webView.addJavascriptInterface(new UpdateBridge(), "AppUpdater");
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view,
+                                             ValueCallback<Uri[]> callback,
+                                             FileChooserParams params) {
+                // 「导入题库」按钮走的正是这里
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                }
+                filePathCallback = callback;
+                // 注意：不要用 params.createIntent()。
+                // 页面里 <input accept=".jsonl,.json,.txt,application/json,text/plain"> 会被
+                // WebView 翻成一个很窄的 MIME 白名单，而 .jsonl / .csv 这类扩展名在系统
+                // MimeTypeMap 里查不到对应 MIME，DocumentsUI 会把文件全标灰、点不动 ——
+                // 表现就是「文件选择器能弹出来但一个文件都选不了」。
+                // 题库格式本来就靠页面自己解析校验，这里放开选所有文件。
+                Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try {
+                    startActivityForResult(Intent.createChooser(intent, "选择题库文件"), REQ_FILE_CHOOSER);
+                } catch (ActivityNotFoundException e) {
+                    filePathCallback = null;
+                    return false;
+                }
+                return true;
+            }
+
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage cm) {
+                Log.i(TAG, "[web] " + cm.message() + " @" + cm.lineNumber());
+                return true;
+            }
+        });
+
+        if (savedInstanceState != null) {
+            webView.restoreState(savedInstanceState);
+        } else {
+            webView.loadUrl(LOCAL_ORIGIN ? ASSET_ORIGIN + "/index.html" : FILE_ENTRY);
+        }
+    }
+
+    /** 把 assets 里的文件直接喂给 WebView，装配出一个本地 https 站点。 */
+    private WebResourceResponse serveAsset(String path, Map<String, String> headers) {
+        if (path == null || path.length() == 0 || "/".equals(path)) {
+            path = "/index.html";
+        }
+        if (path.startsWith("/")) path = path.substring(1);
+        String mime = mimeOf(path);
+        boolean text = mime.startsWith("text/") || mime.contains("json")
+                || mime.contains("javascript") || mime.contains("xml");
+        try {
+            InputStream is = getAssets().open(path);
+            Map<String, String> respHeaders = new HashMap<>();
+            respHeaders.put("Cache-Control", "no-cache");
+            respHeaders.put("Access-Control-Allow-Origin", "*");
+            return new WebResourceResponse(mime, text ? "utf-8" : null, 200, "OK",
+                    respHeaders, is);
+        } catch (IOException e) {
+            return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found",
+                    new HashMap<String, String>(),
+                    new ByteArrayInputStream("404".getBytes()));
+        }
+    }
+
+    private static String mimeOf(String path) {
+        String p = path.toLowerCase(Locale.ROOT);
+        int dot = p.lastIndexOf('.');
+        String ext = dot >= 0 ? p.substring(dot + 1) : "";
+        switch (ext) {
+            case "html":
+            case "htm":
+                return "text/html";
+            case "js":
+            case "mjs":
+                return "application/javascript";
+            case "css":
+                return "text/css";
+            case "json":
+                return "application/json";
+            case "jsonl":
+            case "ndjson":
+            case "txt":
+            case "md":
+                return "text/plain";
+            case "png":
+                return "image/png";
+            case "jpg":
+            case "jpeg":
+                return "image/jpeg";
+            case "svg":
+                return "image/svg+xml";
+            case "webp":
+                return "image/webp";
+            case "ico":
+                return "image/x-icon";
+            case "woff":
+                return "font/woff";
+            case "woff2":
+                return "font/woff2";
+            default:
+                return "application/octet-stream";
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_FILE_CHOOSER) {
+            if (filePathCallback == null) return;
+            Uri[] results = null;
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                    int n = data.getClipData().getItemCount();
+                    results = new Uri[n];
+                    for (int i = 0; i < n; i++) {
+                        results[i] = data.getClipData().getItemAt(i).getUri();
+                    }
+                } else if (data.getData() != null) {
+                    results = new Uri[]{data.getData()};
+                }
+            }
+            filePathCallback.onReceiveValue(results);
+            filePathCallback = null;
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (webView != null) webView.saveState(outState);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (webView != null) {
+            webView.setWebChromeClient(null);
+            webView.destroy();
+            webView = null;
+        }
+        super.onDestroy();
+    }
+
+    /* ==================== App 内自动更新（2026-12-09） ==================== */
+    /**
+     * 页面侧调用：window.AppUpdater.install("https://.../app.apk")
+     * 下载到 cache，然后交给系统安装器。
+     */
+    public class UpdateBridge {
+        @JavascriptInterface
+        public void install(final String apkUrl) {
+            if (apkUrl == null || apkUrl.isEmpty()) return;
+            Log.i(TAG, "update: start download " + apkUrl);
+            updateExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        File dir = new File(getCacheDir(), "updates");
+                        if (!dir.exists()) dir.mkdirs();
+                        File apk = new File(dir, "shuati-update.apk");
+                        HttpURLConnection conn = (HttpURLConnection) new URL(apkUrl).openConnection();
+                        conn.setConnectTimeout(15000);
+                        conn.setReadTimeout(120000);
+                        conn.setInstanceFollowRedirects(true);
+                        conn.connect();
+                        int code = conn.getResponseCode();
+                        if (code != 200) throw new IOException("HTTP " + code);
+                        InputStream in = conn.getInputStream();
+                        FileOutputStream out = new FileOutputStream(apk);
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        out.flush(); out.close(); in.close();
+                        conn.disconnect();
+                        Log.i(TAG, "update: downloaded " + apk.length() + " bytes");
+                        mainHandler.post(new Runnable() {
+                            @Override public void run() { doInstall(apk); }
+                        });
+                    } catch (final Exception e) {
+                        Log.e(TAG, "update: download failed", e);
+                        mainHandler.post(new Runnable() {
+                            @Override public void run() {
+                                notifyJs("error", String.valueOf(e.getMessage()));
+                            }
+                        });
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String version() {
+            try {
+                return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            } catch (Exception e) { return "unknown"; }
+        }
+    }
+
+    private void doInstall(File apk) {
+        try {
+            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apk);
+            Intent it = new Intent(Intent.ACTION_VIEW);
+            it.setDataAndType(uri, "application/vnd.android.package-archive");
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(it);
+            notifyJs("ok", "安装器已打开，请点「安装」");
+        } catch (ActivityNotFoundException e) {
+            // 没有安装器权限时，导到系统「安装未知应用」设置页
+            try {
+                Intent st = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                st.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(st);
+                notifyJs("error", "请在设置里允许本应用安装未知应用，然后再点更新");
+            } catch (Exception e2) {
+                notifyJs("error", "无法打开安装器：" + e.getMessage());
+            }
+        } catch (Exception e) {
+            notifyJs("error", "安装失败：" + e.getMessage());
+        }
+    }
+
+    /** 把结果回传给页面（页面侧 window.onUpdateResult） */
+    private void notifyJs(final String status, final String msg) {
+        if (webView == null) return;
+        final String js = "window.onUpdateResult&&window.onUpdateResult(" +
+                jsStr(status) + "," + jsStr(msg) + ")";
+        webView.post(new Runnable() {
+            @Override public void run() { webView.evaluateJavascript(js, null); }
+        });
+    }
+
+    private static String jsStr(String s) {
+        if (s == null) return "''";
+        return "'" + s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n") + "'";
+    }
+
+}

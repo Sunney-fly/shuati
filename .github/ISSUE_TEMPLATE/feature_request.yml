@@ -1,0 +1,32 @@
+name: 新功能 / 想法
+description: 想要什么都可以提，不用客气
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 你想要什么
+      placeholder: 例如「错题本按科目分组」「导入时自动去重」「支持 Excel」
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: 为什么需要 / 现在怎么凑合用
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: 大概属于哪块
+      options:
+        - 题库导入 / 格式
+        - 刷题与作答
+        - 错题本 / 统计
+        - 云端题库 / 分享码
+        - 界面与易用性
+        - 更新与安装
+        - 其他
+    validations:
+      required: false
