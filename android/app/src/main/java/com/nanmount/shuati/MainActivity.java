@@ -1,10 +1,16 @@
 package com.nanmount.shuati;
 
 import android.app.Activity;
+import android.Manifest;
 import android.content.ActivityNotFoundException;
+import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.util.Log;
 import android.view.ViewGroup;
 import android.webkit.ConsoleMessage;
@@ -21,8 +27,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -151,6 +159,8 @@ public class MainActivity extends Activity {
 
         // 2026-12-09：把更新桥暴露给页面，JS 里用 window.AppUpdater.install(url)
         webView.addJavascriptInterface(new UpdateBridge(), "AppUpdater");
+        // v2.0：导出 / 备份真落盘。页面里 downloadText() 优先调 window.AppFiles.saveText(name, text, mime)
+        webView.addJavascriptInterface(new FileBridge(), "AppFiles");
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(WebView view,
@@ -337,13 +347,25 @@ public class MainActivity extends Activity {
     public class UpdateBridge {
         @JavascriptInterface
         public void install(final String apkUrl) {
+            installChecked(apkUrl, "", 0);
+        }
+
+        /** v2.0（XC-09）：带完整性校验的更新。md5 为空 / size<=0 时退回只校验 URL。 */
+        @JavascriptInterface
+        public void installVerified(final String apkUrl, final String md5, final String size) {
+            long n = 0;
+            try { n = Long.parseLong(String.valueOf(size).trim()); } catch (Exception ignore) { n = 0; }
+            installChecked(apkUrl, md5 == null ? "" : md5.trim().toLowerCase(Locale.ROOT), n);
+        }
+
+        private void installChecked(final String apkUrl, final String expectMd5, final long expectSize) {
             if (apkUrl == null || apkUrl.isEmpty()) return;
             if (!isAllowedUpdateUrl(apkUrl)) {
                 Log.w(TAG, "update: rejected non-whitelisted url");
                 notifyJs("error", "更新地址不在白名单内，已拒绝下载");
                 return;
             }
-            Log.i(TAG, "update: start download " + apkUrl);
+            Log.i(TAG, "update: start download " + apkUrl + " md5=" + expectMd5 + " size=" + expectSize);
             updateExecutor.execute(new Runnable() {
                 @Override
                 public void run() {
@@ -370,6 +392,19 @@ public class MainActivity extends Activity {
                         out.flush(); out.close(); in.close();
                         conn.disconnect();
                         Log.i(TAG, "update: downloaded " + apk.length() + " bytes");
+                        // v2.0（XC-09）：白名单只保证「从自家站拿」，不保证「拿到的是对的那一版」。
+                        // 服务器给了 md5/size 就核；对不上直接拒装。
+                        if (expectSize > 0 && apk.length() != expectSize) {
+                            apk.delete();
+                            throw new IOException("安装包大小不对（" + apk.length() + " ≠ " + expectSize + "），已放弃安装");
+                        }
+                        if (expectMd5 != null && expectMd5.length() == 32) {
+                            String got = md5Of(apk);
+                            if (!expectMd5.equals(got)) {
+                                apk.delete();
+                                throw new IOException("安装包校验失败（md5 " + got + "），已放弃安装");
+                            }
+                        }
                         mainHandler.post(new Runnable() {
                             @Override public void run() { doInstall(apk); }
                         });
@@ -391,6 +426,21 @@ public class MainActivity extends Activity {
                 return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             } catch (Exception e) { return "unknown"; }
         }
+    }
+
+    private static String md5Of(File f) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+        InputStream in = new java.io.FileInputStream(f);
+        try {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+        } finally {
+            in.close();
+        }
+        StringBuilder sb = new StringBuilder();
+        for (byte b : md.digest()) sb.append(String.format(Locale.ROOT, "%02x", b));
+        return sb.toString();
     }
 
     private void doInstall(File apk) {
@@ -428,9 +478,142 @@ public class MainActivity extends Activity {
         });
     }
 
+    /* ==================== v2.0：导出 / 备份真落盘 ====================
+       以前页面只用 Blob + <a download>，Android WebView 对 blob: 下载不会自动落盘，
+       而页面照样提示「已备份 / 已导出」—— 备份是假成功。
+       这里给页面一个最小桥：AppFiles.saveText(name, text, mime)，写到系统「下载」目录：
+         · Android 10+（API 29+）：MediaStore.Downloads，不需要任何权限
+         · Android 7–9（API 24–28）：/sdcard/Download/shuati/，需要 WRITE_EXTERNAL_STORAGE
+       完成后回调 window.onFileSaved(status, name, where, msg)。 */
+    private static final int REQ_PERM_SAVE = 1002;
+    private String pendingSaveName = null, pendingSaveText = null, pendingSaveMime = null;
+
+    private static String safeFileName(String name) {
+        if (name == null || name.trim().isEmpty()) return "shuati-export.txt";
+        String n = name.trim().replace('\\', '_').replace('/', '_').replace(':', '_');
+        if (n.equals(".") || n.equals("..")) n = "shuati-export.txt";
+        if (n.length() > 120) n = n.substring(0, 120);
+        return n;
+    }
+
+    public class FileBridge {
+        @JavascriptInterface
+        public void saveText(final String name, final String text, final String mime) {
+            if (text == null) { notifySaved("error", String.valueOf(name), "", "内容为空"); return; }
+            if (Build.VERSION.SDK_INT < 29
+                    && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                pendingSaveName = name; pendingSaveText = text; pendingSaveMime = mime;
+                mainHandler.post(new Runnable() {
+                    @Override public void run() {
+                        requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_PERM_SAVE);
+                    }
+                });
+                return;
+            }
+            writeInBackground(name, text, mime);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == REQ_PERM_SAVE) {
+            if (grantResults != null && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED && pendingSaveText != null) {
+                writeInBackground(pendingSaveName, pendingSaveText, pendingSaveMime);
+            } else {
+                notifySaved("error", String.valueOf(pendingSaveName), "", "没有存储权限，无法保存到「下载」目录");
+            }
+            pendingSaveName = null; pendingSaveText = null; pendingSaveMime = null;
+            return;
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+    }
+
+    private void writeInBackground(final String name, final String text, final String mime) {
+        updateExecutor.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    String fn = safeFileName(name);
+                    String mimeType = cleanMime(fn, mime);
+                    String where;
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        ContentValues cv = new ContentValues();
+                        cv.put(MediaStore.Downloads.DISPLAY_NAME, fn);
+                        cv.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                        cv.put(MediaStore.Downloads.IS_PENDING, 1);
+                        Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                        if (uri == null) throw new IOException("无法在「下载」目录创建文件");
+                        OutputStream os = getContentResolver().openOutputStream(uri);
+                        if (os == null) {
+                            getContentResolver().delete(uri, null, null);
+                            throw new IOException("无法打开下载文件的写入流");
+                        }
+                        try {
+                            os.write(text.getBytes(StandardCharsets.UTF_8));
+                            os.flush();
+                        } finally {
+                            os.close();
+                        }
+                        cv.clear();
+                        cv.put(MediaStore.Downloads.IS_PENDING, 0);
+                        getContentResolver().update(uri, cv, null, null);
+                        where = "下载";
+                    } else {
+                        File dir = new File(Environment.getExternalStoragePublicDirectory(
+                                Environment.DIRECTORY_DOWNLOADS), "shuati");
+                        if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建下载目录");
+                        File f = new File(dir, fn);
+                        FileOutputStream out = new FileOutputStream(f);
+                        try {
+                            out.write(text.getBytes(StandardCharsets.UTF_8));
+                            out.flush();
+                        } finally {
+                            out.close();
+                        }
+                        where = "下载/shuati";
+                    }
+                    Log.i(TAG, "save: ok " + fn + " bytes=" + text.length() + " where=" + where);
+                    notifySaved("ok", fn, where, "");
+                } catch (final Exception e) {
+                    Log.e(TAG, "save: failed", e);
+                    notifySaved("error", String.valueOf(name), "", String.valueOf(e.getMessage()));
+                }
+            }
+        });
+    }
+
+    /** 保存结果回传页面：window.onFileSaved(status, name, where, msg) */
+    private void notifySaved(final String status, final String name, final String where, final String msg) {
+        if (webView == null) return;
+        final String js = "window.onFileSaved&&window.onFileSaved(" +
+                jsStr(status) + "," + jsStr(name) + "," + jsStr(where) + "," + jsStr(msg) + ")";
+        webView.post(new Runnable() {
+            @Override public void run() { webView.evaluateJavascript(js, null); }
+        });
+    }
+
     private static String jsStr(String s) {
         if (s == null) return "''";
         return "'" + s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n") + "'";
+    }
+
+    /**
+     * v2.0：页面传过来的 MIME 带参数（application/x-ndjson;charset=utf-8），
+     * MediaStore 不认这种值，会按 text/plain 处理并给文件名补一个 .txt
+     * （实测 shuati-backup-2026-12-15.json 变成 ...json.txt，用户「从备份恢复」时就选不到了）。
+     * 这里按扩展名给稳定 MIME，并去掉参数。
+     */
+    private static String cleanMime(String name, String mime) {
+        String m = mime == null ? "" : mime.trim();
+        int semi = m.indexOf(';');
+        if (semi >= 0) m = m.substring(0, semi).trim();
+        String n = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        if (n.endsWith(".json")) return "application/json";
+        if (n.endsWith(".jsonl") || n.endsWith(".ndjson")) return "application/json";
+        if (n.endsWith(".txt") || n.endsWith(".md")) return "text/plain";
+        if (n.endsWith(".csv")) return "text/csv";
+        if (m.isEmpty() || m.equals("application/x-ndjson")) return "text/plain";
+        return m;
     }
 
 }

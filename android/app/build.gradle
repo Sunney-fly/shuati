@@ -8,8 +8,8 @@ android {
         applicationId "com.nanmount.shuati"
         minSdk 24
         targetSdk 34
-        versionCode 10
-        versionName "1.9"
+        versionCode 11
+        versionName "2.0"
     }
 
     compileOptions {
@@ -73,6 +73,10 @@ tasks.register('verifyPwaVersion') {
 
 tasks.register('syncPwaAssets', Copy) {
     from(pwaSrc)
+    // v2.0：以前只同步 index.html，sw.js 停在 v7 被打进包（页面注册的是新壳的 sw.js 路径）。
+    // 现在把壳里要用的静态文件一起同步，免得「源码改了、包里还是老的」再犯一次。
+    from(file('../../app/sw.js'))
+    from(file('../../app/manifest.json'))
     into 'src/main/assets'
     // 备份/临时文件一律不进包
     exclude '*.bak', '*.bak-*', '*.orig', '*.old', '*~'

@@ -299,12 +299,9 @@ body{background:var(--bg);-webkit-font-smoothing:antialiased}
 /* 2026-12-11 依据 wiki\knowledge\B04-wilke-dataviz.md ch19/ch20（颜色不能独自承担信息）：
    原来的瞬时反馈 .just-ok 只变色、.just-bad 只抖 —— 用户开了「减弱动效」后，只剩颜色一条通道，
    而红绿对色觉缺陷者几乎不可分。这里补上第二条通道（符号），动画照旧保留。 */
-.opt.just-ok::after,.opt.just-bad::after{
-  position:absolute;right:14px;top:50%;transform:translateY(-50%);
-  font-size:17px;font-weight:800;line-height:1;pointer-events:none;
-}
-.opt.just-ok::after{content:'\2713';color:var(--ok)}
-.opt.just-bad::after{content:'\2717';color:var(--bad)}
+/* v2.0（XC-04）：符号不再用 ::after 绝对定位（会压住右侧「正确答案/你选的」文字），
+   改成写进 .mark 文本里；这里只保留边框/抖动，作为瞬时强调。 */
+.opt.just-ok,.opt.just-bad{font-weight:600}
 .opt.just-ok{border-color:var(--ok)}
 .opt.just-bad{animation:shakeWrong .3s ease;border-color:var(--bad)}
 .verdict{animation:fadeUp .3s ease}
@@ -615,14 +612,31 @@ function shuffledCopy(q) {
   return Object.assign({}, q, { options: opts, answer: ans });
 }
 const QWIN = 150;
+// v2.0（止血）：当前队列窗口 = S.idx 前后各 QWIN 题。驱逐时必须并进 keep 集。
+// 病根（v1.9 实测复现）：进错题本会把错题正文一次性 ensureQ 进来，QM 超过 QWIN*3 后
+// 只保留「本次传入的 ids」，正在刷的那道题被挤掉 → 返回刷题页直接报「这道题载入失败」。
+function curQueueWindow() {
+  const out = [];
+  if (typeof S === 'undefined' || !S || !S.queue || !S.queue.length) return out;
+  const idx = S.idx || 0;
+  const a = Math.max(0, idx - QWIN);
+  const b = Math.min(S.queue.length, idx + QWIN + 1);
+  for (let i = a; i < b; i++) out.push(S.queue[i]);
+  return out;
+}
 async function ensureQ(ids) {
-  const need = [...new Set(ids)].filter(id => id && !QM.has(id));
+  const want = [...new Set(ids)].filter(id => id);
+  const need = want.filter(id => !QM.has(id));
   for (const id of need) {
     const q = await dbGet('questions', id);
     if (q) QM.set(id, shuffledCopy(q));   // 乱序在这里做
   }
   if (QM.size > QWIN * 3) {
-    const keep = new Set(ids);
+    const keep = new Set(want.concat(curQueueWindow()));
+    if (S && S.queue && S.queue[S.idx]) keep.add(S.queue[S.idx]);
+    // v2.0（P1）：考试判分是逐题从 QM 拿正文的，交卷前若被驱逐 → 整卷判 0 分（实测 right:0/blank:20）。
+    // 考试的题号一律 pin 在窗口里。
+    if (S && S.exam && Array.isArray(S.exam.ids)) for (const id of S.exam.ids) keep.add(id);
     for (const k of [...QM.keys()]) if (!keep.has(k)) QM.delete(k);
   }
 }
@@ -757,7 +771,9 @@ function docxToItems(parsed, catName) {
     var qt = p.qtype || '';
     var opts = (p.options || []).map(function(o) { return String(o.text || o); });
     var item = {
-      id: 'docx-' + ts + '-' + (i + 1),
+      // v2.0：以前用 Date.now() 做 id，同一份 Word 导两次就整套重复、两台设备对不上。
+      // 改成内容 hash，和 JSONL 导入的 id 规则一致（同一题重导 = 覆盖，不是新增）。
+      id: 'docx-' + hash(String(p.q || '').trim() + '|' + String(p.answer || '') + '|' + qt),
       cat: catName || '导入题库',
       sub: qt,
       q: String(p.q || '').trim(),
@@ -933,6 +949,9 @@ function deviceId() {
   return v;
 }
 function isActivated() { return localStorage.getItem('shuati_activated') === '1'; }
+/* v2.0：本地模式 —— 不激活、不登录，只用自己的题库。激活只和「作者加密题库」有关，
+   不该拦着用户导入自己的题。boot() 的闸门认这两个之一。 */
+function isLocalMode() { return localStorage.getItem('shuati_local_mode') === '1'; }
 function setActivated(key, pw) {
   localStorage.setItem('shuati_activated', '1');
   localStorage.setItem('shuati_act_key', key || '');
@@ -976,20 +995,35 @@ async function genActivationKey(adminToken) {
 //   ② 真正合规的做法是服务端下发 Set-Cookie（HttpOnly; Secure; SameSite=Strict），
 //      前端不碰 token。要完全切过去，只需把下面 STORE_MODE 改成 'cookie'，
 //      再让 /quiz/login 带 Set-Cookie —— fetch 必须带 credentials:'include'。
-var STORE_MODE = 'session';          // 'session' | 'cookie'
+/* v2.0 决定：从 'session' 改为 'persist'（token 落 localStorage）。
+   为什么回头：sessionStorage 在 Android WebView 里进程一被杀就没了，v1.9 的后果是
+   「昨天登录、今天打开就显示登录已过期，每次冷启动都要重输密码」——这对低频功能是硬伤，
+   而 PWA/APK 的原点是 appassets.androidplatform.net 或 file://，与 API 不同源，
+   HttpOnly + SameSite 的 cookie 在这种装机形态下拿不到（第三方 cookie 会被拦），
+   所以「不落 localStorage」这条在纯 Web 端成立、在这个壳里没有可用的替代品。
+   代价与对策（诚实记账）：XSS 能读到 token → 只影响该账号的云端题库/学习档案，看不到密码；
+   token 30 天过期、可被 /quiz/logout 主动吊销；v2.0 同时补齐了恢复备份的 XSS 路径（XC-01）。 */
+var STORE_MODE = 'persist';          // 'session' | 'persist'
+var TOKEN_KEY = 'shuati_tok_p';      // 仅 persist 模式使用
 var _memToken = '';
 
 function accountToken() {
   if (_memToken) return _memToken;
   try {
-    var v = sessionStorage.getItem('shuati_session') || '';
-    // 兼容旧版遗留：读一次就搬走并删掉
+    var v = localStorage.getItem(TOKEN_KEY) || '';
+    // 兼容旧版遗留：sessionStorage（v1.9）与更老的 shuati_token，读到就搬到新位置
     if (!v) {
-      var legacy = localStorage.getItem('shuati_token');
-      if (legacy) {
-        accountSetToken(legacy);
-        localStorage.removeItem('shuati_token');
-        return legacy;
+      try { v = sessionStorage.getItem('shuati_session') || ''; } catch (e) { v = ''; }
+      if (!v) {
+        var legacy = localStorage.getItem('shuati_token');
+        if (legacy) {
+          accountSetToken(legacy);
+          localStorage.removeItem('shuati_token');
+          return legacy;
+        }
+      } else {
+        accountSetToken(v);
+        try { sessionStorage.removeItem('shuati_session'); } catch (e) {}
       }
     }
     _memToken = v;
@@ -1006,8 +1040,9 @@ function accountExpired() {
 function accountSetToken(t) {
   _memToken = t || '';
   try {
-    if (t) sessionStorage.setItem('shuati_session', t);
-    else sessionStorage.removeItem('shuati_session');
+    if (t) localStorage.setItem(TOKEN_KEY, t);
+    else localStorage.removeItem(TOKEN_KEY);
+    try { sessionStorage.removeItem('shuati_session'); } catch (e) {}
   } catch (e) { /* 隐私模式禁存储：只保留内存态 */ }
 }
 function setAccount(user, token) {
@@ -1018,6 +1053,7 @@ function clearAccount() {
   try {
     localStorage.removeItem('shuati_user');
     localStorage.removeItem('shuati_token');   // 兼容清掉旧版遗留
+    localStorage.removeItem(TOKEN_KEY);
   } catch (e) {}
   accountSetToken('');                          // 内存 + sessionStorage 一起清
 }
@@ -1289,7 +1325,7 @@ function checkAchievements() {
 }
 
   /* ==================== App 内自动更新（2026-12-09） ==================== */
-var APP_VERSION = '1.9';   // 每次发版改这里
+var APP_VERSION = '2.0';   // 每次发版改这里
   var UPDATE_URL = 'https://nanmount-r-ain.cn/quiz/app/version.json';
   var REPO_URL = 'https://github.com/Sunney-fly/shuati';          // 开源源码 / 更新日志
   var FEEDBACK_URL = 'https://nanmount-r-ain.cn/quiz/feedback.html?v=' + encodeURIComponent(APP_VERSION);  // 意见与需求
@@ -1302,8 +1338,13 @@ var APP_VERSION = '1.9';   // 每次发版改这里
       info = await r.json();
     } catch (e) { return; }
     if (!info || !info.version) return;
-    // 版本比对：版本号不同就提示（简单字符串比较，够用）
-    if (info.version === APP_VERSION) {
+    // v2.0（XC-09）：原来只比「版本号不等」，服务器回退或本地已装新版时会反复提示降级安装，
+    // 装上却失败。改成数值比较：只有远端更高才提示；远端更低 = 已是最新。
+    function verNum(v) {
+      return String(v).split('.').slice(0, 3).map(function(x) { return parseInt(x, 10) || 0; })
+        .reduce(function(a, b) { return a * 1000 + b; }, 0);
+    }
+    if (verNum(info.version) <= verNum(APP_VERSION)) {
       if (!silent) toast('已是最新版本 ' + APP_VERSION);
       return;
     }
@@ -1341,7 +1382,11 @@ var APP_VERSION = '1.9';   // 每次发版改这里
       mask.remove();
       if (window.AppUpdater && window.AppUpdater.install) {
         toast('正在下载新版，稍等…');
-        try { window.AppUpdater.install(info.apk); }
+        try {
+          // v2.0（XC-09）：把服务器给的 md5/size 交给原生层核对，白名单之外再加一道完整性
+          if (window.AppUpdater.installVerified) window.AppUpdater.installVerified(info.apk, info.md5 || '', String(info.size || 0));
+          else window.AppUpdater.install(info.apk);
+        }
         catch (err) { toast('启动下载失败：' + err); }
       } else if (info.apk) {
         // 浏览器环境：直接下载
@@ -1379,6 +1424,9 @@ async function boot() {
     toast('本地数据库打不开，可能处于隐私模式');
   }
   applyFontScale();
+  // v2.0：以前 checkAchievements() 从没被调用过，成就墙永远 0/N。
+  // 启动后补算一次（老用户的历史成绩也能点亮），之后每次记账再防抖补算。
+  scheduleAchvCheck();
   // 激活检查（2026-12-07）：没激活就挡住
 
   // 恢复上次练习范围（2026-12-07）
@@ -1410,7 +1458,7 @@ async function boot() {
   });
   bindGlobalListeners();
   void refreshAccountPw();
-  if (!isActivated()) {
+  if (!isActivated() && !isLocalMode()) {
     S.view = 'activate';
     render();
     return;
@@ -1448,6 +1496,11 @@ function bindGlobalListeners() {
   document.addEventListener('input', onInput);
   document.addEventListener('keydown', onKey);
   document.addEventListener('change', onFileChangeDelegated);
+  // v2.0（XC-12）：模拟考试的「范围」下拉原来只有 click 分支、没有 change 处理，选了不生效
+  document.addEventListener('change', function(e) {
+    var t = e.target;
+    if (t && t.dataset && t.dataset.act === 'exam-cat') { S.examCat = t.value || ''; }
+  });
   ['dragover', 'drop'].forEach(t => document.addEventListener(t, e => e.preventDefault()));
   document.addEventListener('drop', onDrop);
 }
@@ -1459,6 +1512,9 @@ async function onFileChangeDelegated(e) {
   } else if (t.id === 'docx-file') {
     var f = t.files && t.files[0];
     if (f) { await importDocxFile(f); t.value = ''; }
+  } else if (t.id === 'docx-file-home') {
+    var fh = t.files && t.files[0];
+    if (fh) { t.value = ''; await importDocxFile(fh); }
   } else if (t.id === 'restore-file') {
     var f2 = t.files && t.files[0];
     if (f2) { await restoreAll(f2); t.value = ''; }
@@ -1510,15 +1566,26 @@ function normalizeQ(o) {
   const hasOpts = Array.isArray(o.options) && o.options.length > 0;
   const qtype = ['choice', 'qa', 'code'].includes(o.qtype) ? o.qtype : (hasOpts ? 'choice' : 'qa');
   const options = hasOpts ? o.options.map(x => (typeof x === 'string' ? x : JSON.stringify(x))) : [];
-  const answer = o.answer == null ? '' : String(o.answer);
-  const id = String(o.id || hash(q + '|' + answer));
-  return {
-    id, cat: String(o.cat || '未分类').trim() || '未分类', sub: String(o.sub || '').trim(),
-    qtype, q, options, answer,
-    a: String(o.a || o.explain || ''), difficulty: String(o.difficulty || ''),
-    source: String(o.source || ''), tags: Array.isArray(o.tags) ? o.tags.map(String) : [],
-  };
-}
+    const answer = o.answer == null ? '' : String(o.answer);
+    const id = String(o.id || hash(q + '|' + answer));
+    return {
+      // v2.0（XC-01）：cat/sub/tags 会进 class 属性与各种拼接，一律收敛成短纯文本
+      id, cat: cleanTag(o.cat) || '未分类', sub: cleanTag(o.sub),
+      qtype, q, options, answer,
+      a: String(o.a || o.explain || ''), difficulty: String(o.difficulty || ''),
+      source: cleanTag(o.source), tags: Array.isArray(o.tags) ? o.tags.map(cleanTag).filter(Boolean).slice(0, 12) : [],
+      scope: String(o.scope || ''),
+    };
+  }
+
+  /* 分类/子类/标签用的小清洗：去尖括号与控制字符、截断 40 字。不是转义（渲染侧仍走 esc），
+     是为了让脏数据在索引与 class 属性里也不至于长得像标签。 */
+  function cleanTag(v) {
+    return String(v == null ? '' : v)
+      .replace(/[<>]/g, '')
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .trim().slice(0, 40);
+  }
 
 /* overwrite=false 时同 id 跳过（「导入题库」追加）；true 时覆盖（「合并导入」） */
 async function importItems(items, overwrite = true, onProgress) {
@@ -1536,7 +1603,8 @@ async function importItems(items, overwrite = true, onProgress) {
     const q = items[n];
     const k = idxMap.get(q.id);
     const slim = { id: q.id, cat: q.cat, sub: q.sub, qtype: q.qtype, difficulty: q.difficulty,
-                   scope: q.scope || '', q: String(q.q || ''), tags: (q.tags || []).slice(0, 4) };
+                   scope: q.scope || '', q: String(q.q || ''), tags: (q.tags || []).slice(0, 4),
+                   source: q.source || '' };
     if (k !== undefined) {
       if (!overwrite) { skipped++; continue; }
       updated++;
@@ -1574,16 +1642,23 @@ function answerLetters(q) {
 const sameSet = (a, b) => a.length === b.length && [...a].sort().join('') === [...b].sort().join('');
 
 async function judgeChoice(q, picked) {
+  // v2.0（XC-02）：判题里有 await record()，原来 S.answered 在 await 之后才置位，
+  // 双击/连按键盘会在落地前再进一次 → 同一题被记 2 次（实测 wrong 0→2）。这把锁按题生效。
+  if (S._judging) return;
+  S._judging = true;
   const A = answerLetters(q);
   const ok = A.text
     ? picked.length === 1 && stripPrefix(q.options[picked[0].charCodeAt(0) - 65]).trim() === q.answer.trim()
     : sameSet(picked, A.letters);
-  await record(q, ok);
+  // 先落 UI 状态（按钮立刻 disabled、颜色立刻出），再记账
+  S.answered = true; S.ok = ok;
+  S._fb = { id: q.id, ok: ok, ts: Date.now() };
+  render();
+  try {
+    await record(q, ok);
     haptic(ok ? 'ok' : 'bad');
     bumpStreak(ok);
-    S._fb = { id: q.id, ok: ok, ts: Date.now() };
-  S.answered = true; S.ok = ok;
-  render();
+  } finally { S._judging = false; }
   // v1.9（M-07）：瞬时反馈 900ms 后只摘掉 just-* 类，保留 .ok / .bad 的最终颜色
   clearTimeout(S._fbTimer);
   S._fbTimer = setTimeout(function() {
@@ -1593,26 +1668,45 @@ async function judgeChoice(q, picked) {
   }, 900);
 }
 
-async function record(q, ok) {
+/* v2.0（止血）：唯一记账入口。刷题（record）与模考（examSubmit）都走这里，
+   保证 rev / nextRev / inWrong / 每日目标 / 连击 在两条路径上语义一致。
+   opt.fromWrong = 这次是「错题重做」，答对才把该题移出错题本。
+   opt.silent   = 模考用，不逐题 toast、不改本轮统计。 */
+async function applyResult(q, ok, opt) {
+  opt = opt || {};
   const r = R.get(q.id) || { id: q.id, right: 0, wrong: 0, inWrong: false, ts: 0 };
   ok ? r.right++ : r.wrong++;
-    if (!ok) { r.rev = 0; r.nextRev = nextRevTime(r); }
-    else { r.rev = Math.min((r.rev || 0) + 1, REV_STEPS.length - 1); r.nextRev = nextRevTime(r); }
+  if (!ok) { r.rev = 0; r.nextRev = nextRevTime(r); }
+  else { r.rev = Math.min((r.rev || 0) + 1, REV_STEPS.length - 1); r.nextRev = nextRevTime(r); }
   r.last = ok ? 'right' : 'wrong';
   r.ts = Date.now();
   if (!ok) r.inWrong = true;
-  else if (S.returnTo === 'wrong') r.inWrong = false;   // 错题重做答对 → 移出
+  else if (opt.fromWrong) r.inWrong = false;   // 错题重做答对 → 移出
   R.set(q.id, r);
   await dbPut('records', r);
 
-  const d = dayKey();
   // v1.8（G-05）：只 +答题数，保留同一天记录里的 sec（以前整条覆盖把学习时长清零）
-  await updateDay(d, function(rec) { rec.n += 1; });
+  await updateDay(dayKey(), function(rec) { rec.n += 1; });
+  scheduleAchvCheck();
+  if (opt.silent) return r;
 
   if (ok) S.resOk = (S.resOk || 0) + 1; else S.resBad = (S.resBad || 0) + 1;
   S.summary = null;
-  if (ok && S.returnTo === 'wrong') toast('答对了，已移出错题本');
+  if (ok && opt.fromWrong) toast('答对了，已移出错题本');
   else if (!ok) toast('已记入错题本');
+  return r;
+}
+async function record(q, ok) {
+  return applyResult(q, ok, { fromWrong: S.returnTo === 'wrong' });
+}
+/* 成就：以前 checkAchievements() 零调用，进度页那面墙永远是 0/N。
+   现在每次记账后防抖 1.6 秒跑一次（只算内存里的统计，开销很小）。 */
+var _achvTimer = null;
+function scheduleAchvCheck() {
+  clearTimeout(_achvTimer);
+  _achvTimer = setTimeout(function() {
+    try { checkAchievements(); } catch (e) {}
+  }, 1600);
 }
 
 /* ---------------- 会话 ---------------- */
@@ -1666,9 +1760,7 @@ async function startCram(minutes) {
   if (!ids.length) { toast('没有可冲刺的题，先刷几题'); return; }
   S.cramUntil = Date.now() + mins * 60000;
   S.cramMins = mins;
-  S.returnTo = null;
-  S.favRun = false;
-  void start(null, ids);
+  void start(null, ids, { label: '考前冲刺' });
   toast('冲刺开始：' + mins + ' 分钟，' + ids.length + ' 题（错题优先）');
 }
 function cramLeft() {
@@ -1691,19 +1783,26 @@ function quickFive() {
   var ids = arr.slice(0, 5).map(function(x) { return x.id; });
   S.quickMode = true;
   S.quickStart = Date.now();
-  S.returnTo = null;
-  S.favRun = false;
-  void start(null, ids);
+  void start(null, ids, { label: '快速刷 5 题' });
 }
-async function start(cat, idList) {
+/* opts（v2.0）：{ to: 'wrong'|'home'|null, fav: bool, label: string }
+   以前「错题重做」的会话标记是全局 S.returnTo，idList 分支又不复位：
+   错题重做中途回首页再点「继续刷题」，标签变成「错题重刷」，而且答对会**静默把题移出错题本**
+   （实测 inWrong true→false）。现在由调用方显式传上下文，start() 只消费不继承。 */
+async function start(cat, idList, opts) {
+  opts = opts || {};
   // idList 给了就直接当队列用（错题本「只刷错题」走的这条），否则按分类筛
   if (Array.isArray(idList)) {
     if (!idList.length) { toast('这里还没有题'); return; }
     S.queue = idList.slice();
     S.idx = 0; S.picked = []; S.answered = false; S.revealed = false; S.ok = false;
-    S.summary = null; S.lastCat = null; S.cat = (S.favRun ? '我的收藏' : '错题重刷');
+    S.summary = null;
+    S.returnTo = opts.to || null;
+    S.favRun = !!opts.fav;
+    S.lastCat = null;
+    S.cat = opts.label || (S.favRun ? '我的收藏' : (S.returnTo === 'wrong' ? '错题重刷' : '我的题库'));
     S.resOk = 0; S.resBad = 0;
-    saveLast();
+    saveLast(true);
     await ensureQ(S.queue.slice(0, QWIN));
     go('quiz');
     return;
@@ -1714,8 +1813,9 @@ async function start(cat, idList) {
   S.queue = pool.map(q => q.id);
   S.idx = 0; S.picked = []; S.answered = false; S.revealed = false; S.ok = false;
   S.summary = null; S.returnTo = null; S.lastCat = cat || null; S.cat = cat || '全部题目';
+  S.favRun = false;
   S.resOk = 0; S.resBad = 0;
-  saveLast();
+  saveLast(true);
   await ensureQ(S.queue.slice(0, QWIN));
   go('quiz');
 }
@@ -1769,11 +1869,31 @@ function finish() {
   render();
 }
 
-function saveLast() {
+/* v2.0：原来每翻一题就整条写一次队列（38k 题队列 = 725 KB/次，一轮 500 题写 ~400 MB）。
+   改成 900ms 防抖；start() 这类需要立刻落盘的场合传 force=true。 */
+var _lastTimer = null, _lastPending = null;
+function writeLastNow() {
+  const v = _lastPending;
+  _lastPending = null;
+  clearTimeout(_lastTimer);
+  if (!v) return;
   if (S.returnTo || !S.queue.length) return;
+  dbPut('meta', { k: 'last', v });
+}
+function saveLast(force) {
+  if (S.returnTo || !S.queue.length) return;
+  // 内存里立刻是最新的（同页内读 META.last 永远对）；落库防抖，避免每翻一题写整条队列
   const v = { cat: S.lastCat, label: S.cat, ids: S.queue, idx: S.idx, ts: Date.now() };
   META.last = v;
-  dbPut('meta', { k: 'last', v });
+  _lastPending = v;
+  if (force) { writeLastNow(); return; }
+  clearTimeout(_lastTimer);
+  _lastTimer = setTimeout(writeLastNow, 900);
+}
+// 切后台/关页立刻落盘，别让用户「最后一秒杀 App」丢掉进度
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', writeLastNow);
+  document.addEventListener('visibilitychange', function() { if (document.hidden) writeLastNow(); });
 }
 
 async function restoreSession() {
@@ -1954,19 +2074,39 @@ function revLabel(r) {
 function wrongSort() { return META.wrongSort || 'recent'; }
 async function setWrongSort(v) { META.wrongSort = v; await dbPut('meta', { k: 'wrongSort', v }); }
 function wrongList() {
-  const arr = [...R.values()].filter(r => r.inWrong && QM.has(r.id));
+  // v2.0（XC-03）：v1.9 只把 dueReview() 改成看 QIDX，这里仍用 QM.has ——
+  // 选项乱序 / 导入 / 恢复备份都会清空 QM，错题本数字跟着变 0（实测 1→0）。
+  // 与 dueReview() 同源：题目还在索引里就算。
+  const have = new Set(QIDX.map(x => x.id));
+  const arr = [...R.values()].filter(r => r.inWrong && have.has(r.id));
   if (wrongSort() === 'times') arr.sort((a, b) => (b.wrong || 0) - (a.wrong || 0) || (b.ts || 0) - (a.ts || 0));
   else arr.sort((a, b) => (b.ts || 0) - (a.ts || 0));
   return arr;
 }
 
 /* ---------------- 视图 ---------------- */
+/* v2.0：示例题（autoSeed 灌的 mock 题库）与用户自己的题分开算。
+   新手引导、首页主入口都用「自己的题」判断，而不是 QIDX.length。 */
+function isSampleQ(x) {
+  return !!(x && (x.source === 'mock' || /^mock-/.test(String(x.id || ''))));
+}
+function ownQCount() { return QIDX.filter(function(x) { return !isSampleQ(x); }).length; }
+function sampleQCount() { return QIDX.filter(isSampleQ).length; }
 function viewHome() {
   const o = overall();
   const last = META.last;
   const cats = catStats();
+  const samples = sampleQCount();
+  // v2.0：还没导过自己的题时，「把我的题库放进来」是主路，不是藏在页尾的小按钮
+  const importCard = ownQCount() ? '' : `<div class="card pad" style="margin-bottom:10px">
+      <div style="font-weight:700;font-size:15px;margin-bottom:4px">先把你的题库放进来</div>
+      <div class="hint" style="margin-bottom:10px">老师的 Word（.docx）、一行一个 JSON 的 .jsonl/.json/.txt 都能直接导。${samples ? '现在这 ' + samples + ' 道是示例题，导进来之后可以一键移除。' : ''}</div>
+      <button class="btn primary" data-act="import" style="width:100%">导入我的题库</button>
+      <button class="btn ghost" data-act="docx-pick-home" style="margin-top:8px;width:100%">从 Word 导入（.docx）</button>
+      <input type="file" id="docx-file-home" accept=".docx,.txt,.md" hidden />
+    </div>`;
   let resume = '';
-  if (last && Array.isArray(last.ids) && last.idx < last.ids.length - 1) {
+  if (last && Array.isArray(last.ids) && last.ids.length && last.idx < last.ids.length) {
     const left = last.ids.length - last.idx;
     resume = `<button class="card resume" data-act="resume">
       <span class="dot"></span>
@@ -1985,6 +2125,7 @@ function viewHome() {
 
   return `<div class="view">
     <div class="page-h has-new"><h1>刷题</h1><span class="ph-r"><span class="sub">无广告 · 离线可用</span><a class="btn btn-new" href="#/edit" aria-label="新建题目"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建</a></span></div>
+    ${importCard}
     <div class="stats-group" hidden>
     <div class="card stats">
       <div class="accent"><b>${o.total}</b><span>题库</span></div>
@@ -2087,10 +2228,12 @@ function viewQuiz() {
         const fbOn = S._fb && S._fb.id === q.id && (Date.now() - S._fb.ts < 900);
         // v1.9（M-07）：逐项判色——正确项绿（just-ok），只有用户选错的项红（just-bad），多选同样适用
         if (isRight) {
-          cls += ' ok'; mark = '<span class="mark">正确答案</span>';
+          // v2.0（XC-04）：✓/✗ 原来靠 ::after 绝对定位在右侧，和 .mark 文字重叠 15px
+          // （实测「你选的」被压成「你选✗」）。符号改到 .mark 里，一条通道一个位置。
+          cls += ' ok'; mark = '<span class="mark">✓ 正确答案</span>';
           if (fbOn) cls += ' just-ok';
         } else if (isWrongPick) {
-          cls += ' bad'; mark = '<span class="mark">你选的</span>';
+          cls += ' bad'; mark = '<span class="mark">✗ 你选的</span>';
           if (fbOn) cls += ' just-bad';
         }
         else cls += ' muted';
@@ -2132,7 +2275,7 @@ function viewQuiz() {
   return `<div class="view">
     <div class="qhead">
         ${S.cramUntil && cramLeft() > 0 ? `<span class="cram-timer">⚡ ${Math.floor(cramLeft()/60000)}:${String(Math.floor(cramLeft()%60000/1000)).padStart(2,"0")}</span>` : ""}
-      <span class="badge t-${q.qtype}">${esc(q.cat)}${q.sub ? ' · ' + esc(q.sub) : ''}</span>
+    <span class="badge t-${esc(q.qtype)}">${esc(q.cat)}${q.sub ? ' · ' + esc(q.sub) : ''}</span>
       <span style="display:flex;align-items:center;gap:8px"><span>${typeLabel}${q.difficulty ? ' · ' + esc(q.difficulty) : ''}</span><button class="markbtn ${isMarked(q.id) ? 'on' : ''}" data-act="mark" data-id="${esc(q.id)}" title="标记疑问">?</button><button class="favbtn ${isFav(q.id) ? 'on' : ''}" data-act="fav" data-id="${esc(q.id)}" title="收藏">${isFav(q.id) ? '★' : '☆'}</button></span>
     </div>
     <div class="progress">
@@ -2167,6 +2310,16 @@ function viewSummary() {
 function viewWrong() {
   const list = wrongList();
   const due = dueReview();
+  // v2.0（XC-03 配套）：正文按需补载，载完再渲染一次。以前错题本靠 QM 过滤，
+  // 现在改成「题目还在索引里就算」，所以必须自己把正文拉进来，不能假设 QM 里有。
+  const missing = list.filter(r => !QM.has(r.id)).map(r => r.id);
+  if (missing.length) {
+    setTimeout(function() {
+      ensureQ(missing).then(function() {
+        if (S.view === 'wrong') render();
+      }).catch(function() {});
+    }, 0);
+  }
   const dueBox = due.length ? `<div class="card pad" style="margin-bottom:8px;border-left:3px solid #c47f17"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div><b style="font-size:15px">今天该复习 ${due.length} 题</b><div class="hint">按艾宾浩斯间隔（1/2/4/7/15/30 天）</div></div><button class="btn sm primary" data-act="rev-run">开始复习</button></div></div>` : '';
   // 2026-12-06 审查补充：原来只能一条条重做，没有「一次刷完全部错题」的入口
   const runAll = list.length
@@ -2190,10 +2343,15 @@ function viewWrong() {
     ${dueBox}
     ${runAll}
     <div class="wlist">${list.map(r => {
+      /* v2.0（XC-03 配套）：wrongList() 不再依赖 QM 窗口，所以这里必须接受「正文还没载入」，
+         否则直接 q.q 会抛 TypeError 把整个页面渲染打断（实测 PAGE_EXCEPTION）。 */
       const q = QM.get(r.id);
+      const ix = QIDX.find(x => x.id === r.id);
+      const cat = q ? q.cat : (ix ? ix.cat : '');
+      const sub = q ? q.sub : (ix ? ix.sub : '');
       return `<div class="card witem">
-        <div class="wq">${esc(q.q)}</div>
-        <div class="wm"><span>${esc(q.cat)}${q.sub ? ' · ' + esc(q.sub) : ''}</span><span>·</span><span>错 <em>${r.wrong}</em> 次</span><span class="rev-tag ${r.nextRev && r.nextRev <= Date.now() ? 'due' : ''}">${revLabel(r)}</span></div>
+        <div class="wq">${q ? esc(q.q) : '<span class="hint">（正文载入中…）</span>'}</div>
+    <div class="wm"><span>${esc(cat)}${sub ? ' · ' + esc(sub) : ''}</span><span>·</span><span>错 <em>${esc(String(r.wrong == null ? 0 : r.wrong))}</em> 次</span><span class="rev-tag ${r.nextRev && r.nextRev <= Date.now() ? 'due' : ''}">${revLabel(r)}</span></div>
         <div class="wa">
           <button class="btn sm" data-act="redo" data-id="${esc(r.id)}">重做</button>
           <button class="btn sm ghost" data-act="rm" data-id="${esc(r.id)}">移除</button>
@@ -2277,12 +2435,18 @@ async function examSubmit(auto) {
   if (!E || E.submitted) return;
   E.submitted = true;
   E.autoSubmit = !!auto;
+  E.submitTs = Date.now();     // v2.0（XC-05）：成绩单「用时」定格，不再随渲染上涨
   stopExamTimer();
   // 判分 + 写记录
   let right = 0, wrong = 0, blank = 0;
   for (const id of E.ids) {
     const picked = E.answers[id] || [];
-    const q = QM.get(id);
+    // v2.0（P1）：正文不在窗口里就回库读一次，别把「没载入」当成「没答」判成 0 分
+    let q = QM.get(id);
+    if (!q) {
+      q = await dbGet('questions', id);
+      if (q) QM.set(id, q);
+    }
     if (!q) { blank++; continue; }
     if (!picked.length) { blank++; continue; }
     const A = answerLetters(q);
@@ -2291,20 +2455,15 @@ async function examSubmit(auto) {
       ? (picked.length === 1 && picked[0] === 'SELF_OK')
       : (!A.text && sameSet(picked, A.letters));
     if (ok) right++; else wrong++;
-    // 只把错题写进错题本，避免全量写库拖慢
-    if (!ok) {
-      const r = R.get(id) || { id, right: 0, wrong: 0, inWrong: false, ts: 0 };
-      r.wrong++; r.inWrong = true; r.ts = Date.now();
-      R.set(id, r);
-      await dbPut('records', r);
-    } else {
-      const r = R.get(id) || { id, right: 0, wrong: 0, inWrong: false, ts: 0 };
-      r.right++; r.ts = Date.now();
-      R.set(id, r);
-      await dbPut('records', r);
-    }
+    // v2.0（止血）：模考不再自己写 records，统一走 applyResult。
+    // v1.9 的病：模考错题只写 inWrong，不写 rev/nextRev → 错题本显示「未安排」、
+    // dueReview() 永远 0、今日目标与连续天数也不动。现在两条路径同一套语义。
+    await applyResult(q, ok, { silent: true, fromWrong: false });
+    bumpStreak(ok);
   }
   E.result = { right, wrong, blank, total: E.ids.length };
+  S.summary = null;
+  if (wrong) toast('错题已进错题本，并排进复习计划');
   render();
 }
 
@@ -2316,7 +2475,7 @@ function viewExam() {
   if (E.submitted && E.result) {
     const { right, wrong, blank, total } = E.result;
     const score = Math.round(right / total * 100);
-    const used = Math.round((Date.now() - E.startTs) / 1000);
+    const used = Math.round(((E.submitTs || Date.now()) - E.startTs) / 1000);
     return `<div class="view">
       <div class="page-h"><h1>考试结束${E.autoSubmit ? '（超时自动交卷）' : ''}</h1></div>
       <div class="card pad" style="text-align:center">
@@ -2459,7 +2618,7 @@ function viewStats() {
         ${rdUnstarted.length ? '<div class="radar-note">未开始：' + rdUnstarted.map(function(d){return esc(d.name);}).join('、') + '</div>' : ''}
         ${cats.length > 8 ? '<div class="radar-note">最多展示 8 个分类（优先作答多的）</div>' : ''}
       </div>
-      <div class="kpi"><span class="n">${META.bestStreak || 0}</span><span class="u">最高连对</span></div>
+      <div class="kpi"><span class="n">${esc(String(Number(META.bestStreak) || 0))}</span><span class="u">最高连对</span></div>
       <div class="kpi"><span class="n">${streakDays()}</span><span class="u">天连续答题</span></div><div class="kpi" id="study-kpi"><span class="n">—</span><span class="u">今日学习</span></div>
       <div class="rows">
         <div class="row"><span class="k">题库总数</span><span class="v">${o.total}</span></div>
@@ -2482,6 +2641,16 @@ function viewStats() {
     <div class="hint">连续答题按「当天至少答过 1 题」计算；所有数据只存在这台设备的浏览器里。</div>
     <button class="btn ghost" data-act="import">导入 / 追加题库</button>
     <button class="btn ghost" data-act="clear">清空学习记录</button><button class="btn ghost" data-act="backup">备份全部数据（JSON）</button><button class="btn ghost" data-act="restore">从备份恢复</button><input type="file" id="restore-file" accept=".json,application/json" hidden /><div class="card pad" style="margin-top:12px"><div style="display:flex;justify-content:space-between;align-items:center"><div><b style="font-size:15px">选项乱序</b><div class="hint">防止记住"答案是 B"这种</div></div><button class="btn sm ${shuffleOptionsOn() ? 'primary' : 'ghost'}" data-act="toggle-shuffle">${shuffleOptionsOn() ? '已开' : '已关'}</button></div></div>
+    <div class="card pad" style="margin-top:8px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <div><b style="font-size:15px">字号</b><div class="hint">长题干 / 视力不佳时调大</div></div>
+        <span class="hint">${Math.round((Number(META.fontScale) || 1) * 100)}%</span>
+      </div>
+      <div class="seg">${[0.9, 1, 1.1, 1.2, 1.3].map(function(v) {
+        var on = Math.abs((Number(META.fontScale) || 1) - v) < 0.001;
+        return '<button class="chip ' + (on ? 'on' : '') + '" data-act="fs" data-v="' + v + '">' + Math.round(v * 100) + '%</button>';
+      }).join('')}</div>
+    </div>
   </div>`;
 }
 
@@ -2558,12 +2727,14 @@ D. 选项四
 7. 判断题的选项不用写，只写「答案：对」或「答案：错」`;
 
 function viewActivate() {
+  const local = isLocalMode();
   return '<div class="view" style="min-height:100vh;display:flex;flex-direction:column;justify-content:center">' +
     '<div style="text-align:center;margin-bottom:24px">' +
     '<div style="font-size:28px;font-weight:700;color:var(--accent);margin-bottom:8px">刷题</div>' +
-      '<div class="hint">无广告 · 离线可用 · 35,000+ 题</div></div>' +
-      '<button class="btn primary" data-act="try-demo" style="width:100%;margin-bottom:14px;padding:16px;font-size:16px">先试 10 道（不用激活）</button>' +
-      '<div class="hint" style="text-align:center;margin-bottom:12px">登录或注册账号即可免费使用；下载作者的加密题库需要激活码</div>' +
+      '<div class="hint">无广告 · 离线可用 · 自己的题库随时可用</div></div>' +
+      '<button class="btn primary" data-act="local-mode" style="width:100%;margin-bottom:10px;padding:16px;font-size:16px">导入我自己的题库（不用激活）</button>' +
+      '<div class="hint" style="text-align:center;margin-bottom:12px">' + (local ? '已在本地模式：点上面按钮去导入题库；' : '') + '作者的加密题库（44,911 题）需要激活码；登录账号可在换手机时找回学习记录</div>' +
+      '<button class="btn ghost" data-act="try-demo" style="width:100%;margin-bottom:14px">先试 10 道示例题</button>' +
     '<div class="card pad" style="margin-bottom:10px">' +
     '<div style="font-weight:700;font-size:15px;margin-bottom:10px">账号登录</div>' +
     '<input class="inp" id="acct-user" placeholder="账号（2-32 个字符）" autocomplete="username" value="' + esc(accountUser()) + '" ' +
@@ -2687,6 +2858,21 @@ async function deleteQuestion(id) {
   const q = S.queue.indexOf(id);
   if (q >= 0) { S.queue.splice(q, 1); if (S.idx > q) S.idx--; }
   if (S.idx >= S.queue.length && S.queue.length) S.idx = S.queue.length - 1;
+}
+
+/* v2.0：一键移除示例题（autoSeed 灌的 30 道），自己的题和答题记录不动 */
+async function removeSampleQuestions() {
+  const ids = QIDX.filter(isSampleQ).map(x => x.id);
+  if (!ids.length) { toast('现在没有示例题'); return; }
+  if (!await askConfirm(`移除这 ${ids.length} 道示例题？\n你自己导入的题和它们的答题记录不受影响。`)) return;
+  showProgress('正在移除示例题…');
+  try {
+    for (const id of ids) await deleteQuestion(id);
+    META.autoseed = false;
+    await dbPut('meta', { k: 'autoseed', v: false });
+  } finally { hideProgress(); }
+  toast(`已移除 ${ids.length} 道示例题`);
+  render();
 }
 
 async function openEdit(id) {
@@ -2861,6 +3047,22 @@ function viewManage() {
     </div>` : ''}
   </div>`;
 
+  /* 学习档案（v2.0）：换手机不丢学习记录。和「我的云端题库」分开：这里只同步记录/笔记/设置。 */
+  var _sync = S.manage.sync;
+  var _hasTok = !!accountToken();
+  var syncBox = `<div class="card pad" style="margin-bottom:8px">
+    <div class="hd" style="margin-bottom:6px;display:flex;align-items:center;justify-content:space-between">
+      <span>学习档案</span>
+      <span class="chip ${_hasTok ? 'on' : ''}" style="font-size:11px">${_hasTok ? '账号：' + esc(accountUser() || '') : '未登录'}</span>
+    </div>
+    <div class="hint" style="margin-bottom:8px">换手机不丢：错题、笔记、收藏、每日目标、学习天数都同步到你自己账号。只传学习记录，不传题库正文；不公开、不生成分享码。</div>
+    ${_sync ? `<div class="hint" style="margin-bottom:8px${_sync.state === 'error' ? ';color:var(--bad)' : ''}">${esc(_sync.msg || '')}</div>` : ''}
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <button class="btn sm primary" data-act="sync-push" ${_hasTok ? '' : 'disabled style="opacity:.4"'}>同步到云端（先合并再上传）</button>
+      <button class="btn sm ghost" data-act="sync-pull" ${_hasTok ? '' : 'disabled style="opacity:.4"'}>从云端恢复（先预览）</button>
+    </div>
+    <div class="hint" style="margin-top:8px">同步默认手动触发，不会在后台偷偷跑。两个设备都刷过同一题时，取时间较新的那条记录。</div>
+  </div>`;
   const dlBox = dl ? `<div class="card ${dl.state === 'error' ? 'errbox' : 'okbox'}">
     <div class="ok-h">${dl.state === 'loading' ? '从服务器下载中…' : dl.state === 'done' ? '✓ 服务器题库已更新' : '⚠ 下载失败'}</div>
     ${dl.state === 'loading' ? `<div class="dlbar"><i style="width:${dl.pct || 0}%"></i></div>` : ''}
@@ -2888,7 +3090,7 @@ function viewManage() {
     return `<div class="mrow" data-id="${esc(id)}">
       <div class="mq">${esc(q ? q.q : '（正文载入中…）')}</div>
       <div class="mm">
-        <span>#${(p - 1) * per + n + 1} · ${tl}${diff ? ' · ' + esc(diff) : ''}${mk}</span>
+        <span>#${(p - 1) * per + n + 1} · ${tl}${diff ? ' · ' + esc(diff) : ''}${mk}${isSampleQ(ix) ? ' · <span style="color:#c47f17;font-weight:600">示例</span>' : ''}</span>
         <span>·</span>
         <span>${esc(ix.cat)}${ix.sub ? ' · ' + esc(ix.sub) : ''}</span>
       </div>
@@ -2907,9 +3109,9 @@ function viewManage() {
   </div>` : '';
 
   const exportBox = ex ? `<div class="card okbox">
-    <div class="ok-h">✓ 导出成功 · ${ex.count} 题</div>
+    <div class="ok-h">${ex.how === 'native' ? '⏳ 正在保存' : '✓ 导出成功'} · ${ex.count} 题</div>
     <div class="ok-b">文件名 <code>${esc(ex.name)}</code>${ex.cat ? `（分类：${esc(ex.cat)}）` : '（全部题目）'}<br>
-      在浏览器「下载」里取这个文件；用下面的「导入题库」可以原样再导回来。</div>
+      ${ex.how === 'native' ? '保存到手机「下载」目录，完成后会再提示一次。' : '在浏览器「下载」里取这个文件。'}用下面的「导入题库」可以原样再导回来。</div>
   </div>` : '';
 
   const body = total ? `<div class="card" style="padding:0;overflow:hidden">
@@ -2984,6 +3186,7 @@ function viewManage() {
     ${hasBankPassword() ? '' : `<div class="hint" style="margin:6px 2px 0">${BANK_LOCKED_MSG}</div>`}
     <button class="btn ghost" data-act="server-check" ${ck && ck.state === 'loading' ? 'disabled style="opacity:.5"' : ''}>检查服务器题库更新</button>
     ${accountBox}
+    ${syncBox}
     ${dlBox}
     ${ckBox}
     <div class="hint" style="text-align:center">源：${esc(SERVER_BANK)}<br>题库已加密（AES-256），服务端只提供 .enc；点上方「按分类下载（加密版）」或「下载全量加密题库」。</div>
@@ -3009,6 +3212,7 @@ function viewManage() {
       <button class="btn ghost" data-act="merge">合并导入（同 id 覆盖）</button>
     </div>
     <button class="btn bad" data-act="clear-bank" ${total ? '' : 'disabled style="opacity:.4"'}>清空题库</button>
+    ${sampleQCount() ? `<button class="btn ghost" data-act="rm-samples">移除示例题（${sampleQCount()} 道）</button>` : ''}
     <div class="hint" style="text-align:center">导入题库 = 只加新题；合并导入 = 同 id 直接覆盖。删题会同时删掉它的答题记录。</div>
     <div class="card pad" style="margin-top:12px">
       <div class="hd" style="margin-bottom:6px">关于与反馈</div>
@@ -3031,8 +3235,37 @@ function qToLine(q) {
 }
 function makeJSONL(items) { return items.map(qToLine).join('\n') + '\n'; }
 
-function downloadText(name, text) {
-  const blob = new Blob([text], { type: 'application/x-ndjson;charset=utf-8' });
+/* v2.0（止血）：安卓壳里 <a download> 不会落盘 —— MainActivity 原来既没有
+   DownloadListener，也没有下载桥，Android WebView 对 blob: + download 的点击是静默无效的；
+   而页面照样弹「已备份 / 已导出」，这是纯本地 App 唯一的灾难备份上的「假成功」。
+   现在优先走原生桥 AppFiles.saveText（写系统「下载」目录并回报结果），
+   浏览器里仍走 <a download>。返回值告诉调用方到底走了哪条路，别再假装确定成功。 */
+function nativeSaveText(name, text, mime) {
+  try {
+    if (window.AppFiles && typeof window.AppFiles.saveText === 'function') {
+      window.AppFiles.saveText(String(name), String(text), String(mime || 'text/plain'));
+      return true;
+    }
+  } catch (e) { }
+  return false;
+}
+/* 原生侧保存完回调：window.onFileSaved('ok'|'error', name, where, msg) */
+window.onFileSaved = function (status, name, where, msg) {
+  if (status === 'ok') toast('已保存到「' + (where || '下载') + '」：' + name);
+  else toast('保存失败：' + (msg || '未知错误'));
+};
+function downloadText(name, text, mime) {
+  // v2.0：按扩展名给一个干净的 MIME —— Android MediaStore 收到带参数的 MIME 会把
+  // shuati-backup-xxx.json 存成 xxx.json.txt，恢复时选不到。
+  var m = mime;
+  if (!m) {
+    if (/\.json$/i.test(name)) m = 'application/json';
+    else if (/\.(jsonl|ndjson)$/i.test(name)) m = 'application/json';
+    else if (/\.csv$/i.test(name)) m = 'text/csv';
+    else m = 'text/plain';
+  }
+  if (nativeSaveText(name, text, m)) return 'native';
+  const blob = new Blob([text], { type: mime || 'application/x-ndjson;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url; a.download = name; a.style.display = 'none';
@@ -3040,6 +3273,7 @@ function downloadText(name, text) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return 'browser';
 }
 
 async function exportBank(cat) {
@@ -3051,9 +3285,9 @@ async function exportBank(cat) {
   const name = cat
     ? 'qbank-' + String(cat).replace(/[\\/:*?"<>|\s]+/g, '_') + '.jsonl'
     : 'my-qbank.jsonl';
-  downloadText(name, text);
-  S.manage.export = { name, count: items.length, cat: cat || '', ts: Date.now() };
-  toast(`已导出 ${items.length} 题 → ${name}`);
+  const how = downloadText(name, text);
+  S.manage.export = { name, count: items.length, cat: cat || '', ts: Date.now(), how };
+  toast(how === 'native' ? `正在保存 ${items.length} 题 → ${name}` : `已导出 ${items.length} 题 → ${name}`);
   render();
   return { name, text, count: items.length };
 }
@@ -3068,8 +3302,12 @@ async function backupAll() {
     questions: qs, records: rs, days: ds, meta: ms
   };
   const name = 'shuati-backup-' + new Date().toISOString().slice(0, 10) + '.json';
-  downloadText(JSON.stringify(payload), name);
-  toast(`已备份 ${qs.length} 题 / ${rs.length} 条记录`);
+  // 注意：v1.9 之前这里参数是反的（把 JSON 当文件名、把文件名当内容），导出的文件全是错的
+  const how = downloadText(name, JSON.stringify(payload, null, 1));
+  toast(how === 'native'
+    ? `正在保存备份（${qs.length} 题 / ${rs.length} 条记录）…`
+    : `已备份 ${qs.length} 题 / ${rs.length} 条记录（浏览器「下载」里取）`);
+  return how;
 }
 
 async function restoreAll(file) {
@@ -3077,26 +3315,82 @@ async function restoreAll(file) {
   let p;
   try { p = JSON.parse(txt); } catch (e) { toast('文件不是合法 JSON'); return; }
   if (!p || p.app !== 'shuati') { toast('不是本 App 的备份文件'); return; }
-  const qs = Array.isArray(p.questions) ? p.questions : [];
-  const rs = Array.isArray(p.records) ? p.records : [];
-  if (!qs.length) { toast('备份里没有题库'); return; }
+  /* v2.0（XC-01）：这条路径以前把备份里的 questions/records/days/meta 原样入库、原样渲染，
+     伪造一个 shuati-backup-*.json 就能在 WebView 里执行任意 JS（实测 window.__xss=1）。
+     现在一律过白名单 + 类型收敛：题型/数值/只认已知 meta key。 */
+  const NQ = [];
+  if (Array.isArray(p.questions)) {
+    for (const raw of p.questions) {
+      const n = normalizeQ(raw);
+      if (n) NQ.push(n);
+    }
+  }
+  const qs = NQ;
+  const QTYPE_OK = { choice: 1, qa: 1, code: 1 };
+  const num = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
+  const rs = (Array.isArray(p.records) ? p.records : []).map(function(raw) {
+    if (!raw || typeof raw !== 'object' || raw.id == null) return null;
+    const r = {
+      id: String(raw.id), right: Math.max(0, num(raw.right, 0)), wrong: Math.max(0, num(raw.wrong, 0)),
+      ts: Math.max(0, num(raw.ts, 0)), inWrong: !!raw.inWrong,
+      last: raw.last === 'right' ? 'right' : (raw.last === 'wrong' ? 'wrong' : ''),
+    };
+    if (raw.nextRev != null) { const v = num(raw.nextRev, 0); if (v > 0) r.nextRev = v; }
+    if (raw.rev != null) r.rev = Math.min(Math.max(0, num(raw.rev, 0)), 6);
+    if (raw.fav) r.fav = true;
+    if (raw.marked) r.marked = true;
+    if (raw.note != null) r.note = String(raw.note).slice(0, 4000);
+    return r;
+  }).filter(Boolean);
+  const days = (Array.isArray(p.days) ? p.days : []).map(function(d) {
+    if (!d || typeof d !== 'object') return null;
+    const k = String(d.d || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(k)) return null;
+    return { d: k, n: Math.max(0, num(d.n, 0)), sec: Math.max(0, num(d.sec, 0)) };
+  }).filter(Boolean);
+  const META_OK = { dailyGoal: 1, wrongSort: 1, shuffleOptions: 1, fontScale: 1, haptic: 1, sound: 1,
+                    practiceCat: 1, practiceScope: 1, practiceQtype: 1, bestStreak: 1, autoseed: 1, last: 1 };
+  const meta = (Array.isArray(p.meta) ? p.meta : []).map(function(m) {
+    if (!m || typeof m !== 'object') return null;
+    const k = String(m.k || '');
+    if (!META_OK[k]) return null;
+    let v = m.v;
+    if (k === 'shuffleOptions' || k === 'haptic' || k === 'sound' || k === 'autoseed') v = !!v;
+    else if (k === 'dailyGoal' || k === 'fontScale' || k === 'bestStreak') v = num(v, k === 'fontScale' ? 1 : 0);
+    else if (k === 'last') v = (v && typeof v === 'object' && Array.isArray(v.ids)) ? v : null;
+    else if (k === 'wrongSort') v = v === 'times' ? 'times' : 'recent';
+    else if (k === 'practiceQtype') v = QTYPE_OK[v] ? v : '';
+    else v = String(v == null ? '' : v).slice(0, 200);
+    return { k: k, v: v };
+  }).filter(Boolean);
+  if (!qs.length) { toast('备份里没有可用的题库'); return; }
 
   const ok = await askConfirm(`恢复备份会覆盖当前数据：\n· 题库 ${qs.length} 题\n· 记录 ${rs.length} 条\n\n继续？`);
   if (!ok) return;
 
+  // v2.0：覆盖前先把「当前」另存一份，恢复错了还能回去
+  try {
+    const [cq, cr, cd, cm] = await Promise.all([
+      dbAll('questions'), dbAll('records'), dbAll('days'), dbAll('meta')
+    ]);
+    downloadText('shuati-pre-restore-' + Date.now() + '.json',
+      JSON.stringify({ app: 'shuati', ver: 1, ts: Date.now(), questions: cq, records: cr, days: cd, meta: cm }, null, 1));
+  } catch (e) { /* 存不下也继续，下面还有确认 */ }
+
   await dbClear(['questions', 'records', 'days', 'meta']);
   await dbPutAll('questions', qs);
   if (rs.length) await dbPutAll('records', rs);
-  if (Array.isArray(p.days) && p.days.length) await dbPutAll('days', p.days);
-  if (Array.isArray(p.meta) && p.meta.length) await dbPutAll('meta', p.meta);
+  if (days.length) await dbPutAll('days', days);
+  if (meta.length) await dbPutAll('meta', meta);
 
   QIDX = qs.map(q => ({ id: q.id, cat: q.cat, sub: q.sub, qtype: q.qtype, difficulty: q.difficulty,
-                        scope: q.scope || '', q: String(q.q || ''), tags: (q.tags || []).slice(0, 4) }))
+                        scope: q.scope || '', q: String(q.q || ''), tags: (q.tags || []).slice(0, 4),
+                        source: q.source || '' }))
             .sort((a, b) => byCatZh(a, b) || String(a.id).localeCompare(String(b.id)));
   QM.clear();
   R = new Map(rs.map(r => [r.id, r]));
-  DAYS = Object.fromEntries((p.days || []).map(d => [d.d, d.n]));
-  META = Object.fromEntries((p.meta || []).map(m => [m.k, m.v]));
+  DAYS = Object.fromEntries(days.map(d => [d.d, d.n]));
+  META = Object.fromEntries(meta.map(m => [m.k, m.v]));
   applyFontScale();
   render();
   toast(`已恢复：${qs.length} 题 / ${rs.length} 条记录`);
@@ -3379,6 +3673,11 @@ async function route(first) {
     const need = [...R.values()].filter(r => r.inWrong && !QM.has(r.id)).map(r => r.id);
     if (need.length) await ensureQ(need);
   }
+  // v2.0（止血）：上面的预热可能把「正在刷的那道题」挤出正文窗口（QM 超限只留本次 ids），
+  // 回到刷题页时补一次，避免直接抛「这道题载入失败或已被删除」。
+  if (S.view === 'quiz' && S.queue.length && !current()) {
+    await ensureQ([S.queue[S.idx]]);
+  }
   // 学习时长：只在刷题页计时（2026-12-07）
   if (S.view === 'quiz') studyStart(); else studyStop();
   render();
@@ -3408,11 +3707,11 @@ async function onClick(e) {
     var todo = scAll.filter(function(q) { var r = R.get(q.id); return !r || !r.ts; });
     if (!todo.length) {
       if (confirm('这个范围已经全部刷完（共 ' + scAll.length + ' 题）。要重刷一遍吗？')) {
-        void start(null, scAll.map(function(x) { return x.id; }));
+        void start(null, scAll.map(function(x) { return x.id; }), { label: practiceLabel() });
       }
       return;
     }
-    void start(null, todo.map(function(x) { return x.id; }));
+    void start(null, todo.map(function(x) { return x.id; }), { label: practiceLabel() });
     return; }
   if (act === 'resume') {
     if (await restoreSession()) go('quiz');
@@ -3560,10 +3859,14 @@ async function onClick(e) {
   if (act === 'relogin') {
     // v1.9（M-13）：token 失效后给一个明确的重新登录入口（账号名会预填在登录页）
     S.view = 'activate';
+    // v2.0（XC-13）：只改 S.view 不改 hash，刷新/进程重建会退回 #/manage 的过期页
+    try { history.replaceState(null, '', '#/home'); } catch (e) {}
     render();
     window.scrollTo(0, 0);
     return;
   }
+  if (act === 'sync-push') { void syncPushFlow(); return; }
+  if (act === 'sync-pull') { void syncPullFlow(); return; }
   if (act === 'acct-activate') {
     // v1.8：已登录的普通账号在账户卡里输入激活码，只解锁加密题库，不动账号
     var akin = document.getElementById('acct-act-key');
@@ -3636,6 +3939,14 @@ async function onClick(e) {
         ? '退出登录？账号还在服务器上，下次用账号密码登回来就行；会清除本机登录状态和解密密钥，题库和进度都会保留。'
         : '退出激活？退出后会清除本机解密密钥，题库和进度都会保留；加密题库需要向作者要新的激活码才能再次解锁。');
       if (!ok) return;
+      // v2.0：退出登录顺手让服务器把这个 token 作废（v1.9 之前只能等 30 天自然过期）
+      if (isAcct) {
+        try {
+          await fetch('https://nanmount-r-ain.cn/quiz/logout', {
+            method: 'POST', headers: { 'X-Quiz-Token': accountToken() }, cache: 'no-store',
+          });
+        } catch (e) {}
+      }
       localStorage.removeItem('shuati_activated');
       localStorage.removeItem('shuati_act_key');
       localStorage.removeItem('shuati_bank_pw');
@@ -3644,6 +3955,15 @@ async function onClick(e) {
       render();
       toast(isAcct ? '已退出登录' : '已退出激活');
     })();
+    return;
+  }
+  if (act === 'local-mode') {
+    localStorage.setItem('shuati_local_mode', '1');
+    S.tryMode = false;
+    S.view = 'home';
+    try { history.replaceState(null, '', '#/home'); } catch (e) {}
+    render();
+    toast('本地模式：自己的题库不用激活，存在这台设备里');
     return;
   }
   if (act === 'try-demo') {
@@ -3661,7 +3981,7 @@ async function onClick(e) {
         localStorage.setItem('shuati_try_mode', '1');
         S.tryMode = true;
         toast('已准备 ' + items.length + ' 道示例题');
-        void start(null, items.map(function(x) { return x.id; }));
+        void start(null, items.map(function(x) { return x.id; }), { label: '示例题' });
       } catch (e) {
         toast('加载示例失败：' + (e && e.message ? e.message : e));
       }
@@ -3690,7 +4010,12 @@ async function onClick(e) {
   }
   if (act === 'submit-qa') {
     var qid = el.dataset.id;
-    var ta = document.querySelector('[data-ans-id="' + qid + '"]');
+    // v2.0：qid 可能来自导入/恢复的任意字符串，拼进选择器会抛 SyntaxError 打断交卷；
+    // 改成按属性值比对，不做选择器拼接。
+    var ta = null, allTa = document.querySelectorAll('[data-ans-id]');
+    for (var ti = 0; ti < allTa.length; ti++) {
+      if (allTa[ti].getAttribute('data-ans-id') === qid) { ta = allTa[ti]; break; }
+    }
     var txt = ta ? ta.value.trim() : '';
     if (!txt) { toast('先写点东西再提交'); return; }
     S.myAns = S.myAns || {};
@@ -3704,8 +4029,13 @@ async function onClick(e) {
   }
   if (act === 'self') {
     const q = current(); if (!q) return;
+    if (S._judging || S.answered) return;   // v2.0（XC-02）：自评也只记一次
+    S._judging = true;
+    S.answered = true;
     const ok = el.dataset.ok === '1';
-    record(q, ok).then(() => { S.answered = true; S.ok = ok; render(); });
+    S.ok = ok;
+    render();
+    record(q, ok).then(() => { S._judging = false; }).catch(() => { S._judging = false; });
     return;
   }
   if (act === 'next') { nextQ(); return; }
@@ -3715,17 +4045,13 @@ async function onClick(e) {
   if (act === 'redo') { void redoOne(el.dataset.id); return; }
   if (act === 'mark') { void toggleMark(el.dataset.id).then(() => render()); return; }
   if (act === 'mark-run') {
-    S.favRun = false;
-    S.returnTo = 'home';
-    void start(null, markedIds());
+    void start(null, markedIds(), { to: 'home', label: '疑问标记' });
     return;
   }
   if (act === 'fav') { void toggleFav(el.dataset.id).then(() => render()); return; }
   if (act === 'fav-run') {
     const ids = favIds();
-    S.favRun = true;
-    S.returnTo = 'home';
-    void start(null, ids);
+    void start(null, ids, { to: 'home', fav: true, label: '我的收藏' });
     return;
   }
   // —— 模拟考试 ——
@@ -3737,6 +4063,12 @@ async function onClick(e) {
       render();
       toast(v ? '选项乱序已开（下次进题生效）' : '选项乱序已关');
     });
+    return;
+  }
+  // v2.0：字号设置（v1.9 删掉假按钮时把能力也删没了，这里接回真正生效的一档）
+  if (act === 'fs') {
+    var fsv = Number(el.dataset.v) || 1;
+    void setFontScale(fsv).then(function() { render(); });
     return;
   }
   if (act === 'show-format') {
@@ -3760,6 +4092,11 @@ async function onClick(e) {
     // v1.9（M-06）：这里原先被错绑到了 setFontScale；恢复为打开 .docx/.txt/.md 文件选择
     var df = document.getElementById('docx-file');
     if (df) df.click(); else toast('没有找到文件选择框');
+    return;
+  }
+  if (act === 'docx-pick-home') {
+    var dfh = document.getElementById('docx-file-home');
+    if (dfh) dfh.click(); else toast('没有找到文件选择框');
     return;
   }
   if (act === 'goal-edit') {
@@ -3826,12 +4163,10 @@ async function onClick(e) {
     void setWrongSort(el.dataset.v).then(() => { render(); });
     return;
   }
-  if (act === 'rev-run') { var ids = dueReview().map(function(r){return r.id;}); S.returnTo='wrong'; void start(null, ids); return; }
+  if (act === 'rev-run') { var ids = dueReview().map(function(r){return r.id;}); void start(null, ids, { to: 'wrong', label: '到期复习' }); return; }
   if (act === 'wrong-run') {
     const ids = [...R.values()].filter(r => r.inWrong).map(r => r.id);
-    S.favRun = false;
-    S.returnTo = 'wrong';
-    void start(null, ids);
+    void start(null, ids, { to: 'wrong', label: '错题重刷' });
     return;
   }
   if (act === 'rm') {
@@ -3840,6 +4175,7 @@ async function onClick(e) {
     return;
   }
   if (act === 'backup') { void backupAll(); return; }
+  if (act === 'rm-samples') { void removeSampleQuestions(); return; }
   if (act === 'restore') { const el2 = $('#restore-file'); if (el2) el2.click(); return; }
   if (act === 'clear') {
     if (!await askConfirm('清空所有学习记录（题库保留）？')) return;
@@ -3898,7 +4234,8 @@ function onKey(e) {
   if (e.isComposing || e.keyCode === 229) return;
   if (document.querySelector('.modal-mask')) return;
   if (isTypingTarget(e.target)) return;
-  if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+  // v2.0（XC-07）：v1.9 把 shiftKey 也拦了，Shift+A 这类大写字母不再判题；IME 由 isComposing/keyCode 229 负责
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   const q = current(); if (!q) return;
   if (e.key === 'Enter' && S.answered) { e.preventDefault(); nextQ(); return; }
   if (q.qtype === 'choice' && !S.answered) {
@@ -4195,6 +4532,219 @@ async function cloudUploadCurrent() {
   await cloudUpload(text, String(name).trim() || '我的题库', scope.isPublic);
 }
 
+/* ---------------- 学习档案：账号级同步 + 换机恢复（v2.0） ----------------
+   和「云端题库」是两件事：题库文本走 /quiz/bank/*，这里只走学习档案
+   （每条题的记录、笔记、收藏、每日目标与时长、成就、上次进度），所以体积小、隐私敏感。
+   接口：GET /quiz/sync/stat | GET /quiz/sync/pull | POST /quiz/sync/push
+   合并规则在客户端做（服务端只做带版本号的整档存取），冲突显式暴露给用户选。 */
+var SYNC_API = 'https://nanmount-r-ain.cn/quiz/sync/';
+
+async function syncCall(path, body) {
+  var tok = accountToken();
+  if (!tok) throw new Error('请先登录账号');
+  var init = { cache: 'no-store', headers: { 'X-Quiz-Token': tok } };
+  if (body) {
+    init.method = 'POST';
+    init.headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  var res = await fetch(SYNC_API + path, init);
+  var j = null;
+  try { j = await res.json(); } catch (e) { j = null; }
+  if (res.status === 409) return { ok: false, conflict: true, rev: (j && j.rev) || 0 };
+  if (!j) throw new Error('服务器没有响应（HTTP ' + res.status + '）');
+  return j;
+}
+
+async function archiveBuild() {
+  var daysRecs = [];
+  try { daysRecs = await dbAll('days'); } catch (e) { daysRecs = []; }
+  var days = daysRecs.map(function(d) { return { d: d.d, n: Number(d.n) || 0, sec: Number(d.sec) || 0 }; });
+  var records = [];
+  R.forEach(function(r) {
+    if (!r || !r.id) return;
+    if (!(r.ts || r.fav || r.marked || r.note || r.inWrong)) return;   // 只有「碰过」的题才传
+    records.push({
+      id: r.id, right: r.right || 0, wrong: r.wrong || 0, ts: r.ts || 0,
+      inWrong: !!r.inWrong, rev: r.rev || 0, nextRev: r.nextRev || 0,
+      fav: !!r.fav, marked: !!r.marked, last: r.last || '',
+      note: String(r.note || '').slice(0, 2000),
+    });
+  });
+  var meta = {};
+  ['dailyGoal', 'practiceCat', 'practiceScope', 'practiceQtype', 'wrongSort',
+   'shuffleOptions', 'fontScale', 'haptic', 'sound', 'bestStreak'].forEach(function(k) {
+    if (META[k] !== undefined && META[k] !== null) meta[k] = META[k];
+  });
+  return {
+    v: 1, savedAt: Date.now(), app: APP_VERSION, device: deviceId().slice(0, 24),
+    records: records, days: days, meta: meta, achv: achvState(), last: META.last || null,
+  };
+}
+
+function archiveCounts(a) {
+  var recs = (a && a.records) || [];
+  var days = (a && a.days) || [];
+  return {
+    records: recs.length,
+    done: recs.filter(function(r) { return r.ts; }).length,
+    wrong: recs.filter(function(r) { return r.inWrong; }).length,
+    notes: recs.filter(function(r) { return r.note; }).length,
+    days: days.length,
+  };
+}
+
+/* 合并：记录按题 id 取 ts 新的一条；days 同日取 max；meta 以较新档案为底、bestStreak 取大；
+   成就取并集。返回新对象，不改入参。 */
+function archiveMerge(localArc, remoteArc) {
+  var out = {
+    v: 1, savedAt: Date.now(), app: APP_VERSION, device: deviceId().slice(0, 24),
+    records: [], days: [], meta: {}, achv: {}, last: null,
+  };
+  var rmap = new Map();
+  (remoteArc.records || []).forEach(function(r) { if (r && r.id) rmap.set(r.id, r); });
+  (localArc.records || []).forEach(function(r) {
+    if (!r || !r.id) return;
+    var o = rmap.get(r.id);
+    if (!o || (r.ts || 0) >= (o.ts || 0)) rmap.set(r.id, r);
+  });
+  out.records = [...rmap.values()];
+
+  var dmap = new Map();
+  (remoteArc.days || []).forEach(function(d) {
+    if (d && d.d) dmap.set(d.d, { d: d.d, n: Number(d.n) || 0, sec: Number(d.sec) || 0 });
+  });
+  (localArc.days || []).forEach(function(d) {
+    if (!d || !d.d) return;
+    var o = dmap.get(d.d) || { d: d.d, n: 0, sec: 0 };
+    dmap.set(d.d, { d: d.d, n: Math.max(o.n, Number(d.n) || 0), sec: Math.max(o.sec, Number(d.sec) || 0) });
+  });
+  out.days = [...dmap.values()];
+
+  var newer = (localArc.savedAt || 0) >= (remoteArc.savedAt || 0) ? localArc : remoteArc;
+  var older = newer === localArc ? remoteArc : localArc;
+  out.meta = Object.assign({}, older.meta || {}, newer.meta || {});
+  out.meta.bestStreak = Math.max(
+    Number((localArc.meta || {}).bestStreak) || 0,
+    Number((remoteArc.meta || {}).bestStreak) || 0);
+  out.achv = Object.assign({}, remoteArc.achv || {}, localArc.achv || {});
+  var lt = (localArc.last && localArc.last.ts) || 0;
+  var rt = (remoteArc.last && remoteArc.last.ts) || 0;
+  out.last = lt >= rt ? (localArc.last || remoteArc.last || null) : (remoteArc.last || localArc.last || null);
+  return out;
+}
+
+async function archiveApply(arc) {
+  showProgress('正在写入学习档案…');
+  try {
+    for (var i = 0; i < (arc.records || []).length; i++) {
+      var r = arc.records[i];
+      if (!r || !r.id) continue;
+      R.set(r.id, r);
+      await dbPut('records', r);
+    }
+    for (var k = 0; k < (arc.days || []).length; k++) {
+      var d = arc.days[k];
+      if (!d || !d.d) continue;
+      DAYS[d.d] = Number(d.n) || 0;
+      await dbPut('days', d);
+    }
+    var mk = Object.keys(arc.meta || {});
+    for (var m = 0; m < mk.length; m++) {
+      META[mk[m]] = arc.meta[mk[m]];
+      await dbPut('meta', { k: mk[m], v: arc.meta[mk[m]] });
+    }
+    if (arc.achv) { try { saveAchv(Object.assign({}, achvState(), arc.achv)); } catch (e) {} }
+    if (arc.last && Array.isArray(arc.last.ids)) {
+      META.last = arc.last;
+      await dbPut('meta', { k: 'last', v: arc.last });
+    }
+  } finally { hideProgress(); }
+  applyFontScale();
+  render();
+}
+
+function archiveSummaryText(c) {
+  return '记录 ' + c.records + ' 条（做过 ' + c.done + ' · 错题 ' + c.wrong + ' · 笔记 ' + c.notes + '）· 学习 ' + c.days + ' 天';
+}
+
+/* 同步到云端：先拉云端 → 合并 → 预览 → 用户确认后才上传 */
+async function syncPushFlow() {
+  if (!accountToken()) { toast('请先登录账号'); return; }
+  S.manage.sync = { state: 'loading', msg: '正在读取云端档案…' };
+  if (S.view === 'manage') render();
+  try {
+    var local = await archiveBuild();
+    var remote = await syncCall('pull');
+    if (!remote.ok) throw new Error(remote.err || '读取失败');
+    var rc = remote.data ? archiveCounts(remote.data) : { records: 0, done: 0, wrong: 0, notes: 0, days: 0 };
+    var lc = archiveCounts(local);
+    var merged, preview;
+    if (!remote.data) {
+      merged = local;
+      preview = '云端还没有你的学习档案。\n本机：' + archiveSummaryText(lc) +
+        '\n\n现在把本机档案上传到账号「' + (accountUser() || '') + '」？\n（只传学习记录与设置，不传题库正文；不公开、不生成分享码）';
+    } else {
+      merged = archiveMerge(local, remote.data);
+      preview = '云端已有档案。\n云端：' + archiveSummaryText(rc) + '\n本机：' + archiveSummaryText(lc) +
+        '\n合并后：' + archiveSummaryText(archiveCounts(merged)) +
+        '\n\n合并规则：同一题取时间较新的一条记录；每天的学习量取较大值；设置以较新的一方为准。\n\n确认上传合并结果？';
+    }
+    var ok = await askConfirm(preview);
+    if (!ok) { S.manage.sync = null; render(); return; }
+    var ret = await syncCall('push', { data: merged, baseRev: remote.rev || 0, device: deviceId().slice(0, 24) });
+    if (ret && ret.conflict) {
+      S.manage.sync = { state: 'error', msg: '云端档案刚被别的设备更新过，请再点一次「同步」重新合并' };
+      render();
+      return;
+    }
+    if (!ret || !ret.ok) throw new Error((ret && ret.err) || '上传失败');
+    await archiveApply(merged);
+    S.manage.sync = {
+      state: 'done',
+      msg: '已同步到云端（第 ' + ret.rev + ' 版，' + Math.round((ret.bytes || 0) / 1024) + ' KB）· ' + archiveSummaryText(archiveCounts(merged)),
+    };
+    toast('学习档案已同步');
+  } catch (e) {
+    S.manage.sync = { state: 'error', msg: '同步失败：' + (e && e.message ? e.message : e) };
+  }
+  if (S.view === 'manage') render();
+}
+
+/* 从云端恢复到本机：先预览，再选「合并」或「用云端覆盖本机」；覆盖前自动存本机快照 */
+async function syncPullFlow() {
+  if (!accountToken()) { toast('请先登录账号'); return; }
+  S.manage.sync = { state: 'loading', msg: '正在读取云端档案…' };
+  if (S.view === 'manage') render();
+  try {
+    var remote = await syncCall('pull');
+    if (!remote.ok) throw new Error(remote.err || '读取失败');
+    if (!remote.data) throw new Error('云端还没有学习档案，先在这台设备上点「同步到云端」');
+    var local = await archiveBuild();
+    var rc = archiveCounts(remote.data), lc = archiveCounts(local);
+    var mc = archiveCounts(archiveMerge(local, remote.data));
+    var pick = await askConfirm('云端档案（更新于 ' + new Date((remote.updatedAt || 0) * 1000).toLocaleString() + '）\n云端：' +
+      archiveSummaryText(rc) + '\n本机：' + archiveSummaryText(lc) + '\n合并后：' + archiveSummaryText(mc) +
+      '\n\n确定 = 合并（两边都留，推荐）；取消 = 再问一次要不要用云端覆盖本机。');
+    var arc;
+    if (pick) {
+      arc = archiveMerge(local, remote.data);
+    } else {
+      var overwrite = await askConfirm('用云端档案覆盖本机？\n本机现在：' + archiveSummaryText(lc) + '\n覆盖后：' + archiveSummaryText(rc) +
+        '\n\n覆盖前会自动把本机档案另存一份 JSON（手机「下载」目录），随时能恢复回来。');
+      if (!overwrite) { S.manage.sync = null; render(); return; }
+      arc = remote.data;
+    }
+    try { await backupAll(); } catch (e) {}
+    await archiveApply(arc);
+    S.manage.sync = { state: 'done', msg: '已恢复到本机 · ' + archiveSummaryText(archiveCounts(arc)) };
+    toast('学习档案已恢复');
+  } catch (e) {
+    S.manage.sync = { state: 'error', msg: '恢复失败：' + (e && e.message ? e.message : e) };
+  }
+  if (S.view === 'manage') render();
+}
+
 /* ---------------- Service Worker ---------------- */
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
@@ -4308,8 +4858,17 @@ boot();
     var seen = '0';
     try { seen = localStorage.getItem(ONB_KEY) || '0'; } catch (e) { }
     if (seen === '1') return;
-    // v1.9（M-21）：已有题不弹；只在空库首页弹出
-    if (typeof QIDX !== 'undefined' && QIDX.length) {
+    // v2.0（止血）：v1.9 写的是「QIDX.length>0 就不弹」，但 boot() 先 autoSeed 灌了 30 道
+    // 示例题，于是全新用户永远看不到引导（实测）。改成只认「用户自己的题」，示例题不算。
+    var own = 0;
+    if (typeof QIDX !== 'undefined' && QIDX && QIDX.length) {
+      for (var i = 0; i < QIDX.length; i++) {
+        var x = QIDX[i];
+        var sample = x && (x.source === 'mock' || /^mock-/.test(String(x.id || '')));
+        if (!sample) own++;
+      }
+    }
+    if (own > 0) {
       try { localStorage.setItem(ONB_KEY, '1'); } catch (e) { }
       return;
     }
@@ -4403,7 +4962,7 @@ boot();
     var top = scored.filter(function (p) { return p[1] > 10; }).map(function (p) { return p[0]; });
     var queue = top.length ? top : scored.map(function (p) { return p[0]; });
     toast('按相关度排序：' + queue.length + ' 题（高相关 ' + top.length + ' 题优先）');
-    await start(null, queue);
+    await start(null, queue, { label: '按含金量排序' });
   }
 
   document.addEventListener('click', function (e) {
@@ -4435,6 +4994,9 @@ boot();
     var sum = e.target.closest && e.target.closest('details.fold > summary');
     if (!sum) return;
     var det = sum.parentNode;
+    // v2.0（XC-12）：模拟考试那块里有 <select>（范围），把 [data-act] 全搬进弹层会
+    // 把下拉变成一个不展开的长按钮，功能直接废掉。带下拉的折叠一律不劫持，让它原生展开。
+    if (det.querySelector('select')) return;
     e.preventDefault();
     e.stopPropagation();
     var acts = det.querySelectorAll('[data-act]');
@@ -4536,9 +5098,11 @@ boot();
     };
     return true;
   }
-  throttleWrap('start', 600);
-  throttleWrap('nextQ', 350);
-  throttleWrap('prevQ', 350);
+  /* v2.0：原来连 start 都被 600ms 节流「静默吞掉」—— 点「继续刷题」如果距上一次 start 不到 0.6s，
+     这一下就什么都不发生（实测：错题重做 → 回首页 → 继续刷题，队列与上下文仍停留在上一轮）。
+     开新队列是用户的显式意图，不能悄悄丢；只有「下一题/上一题」保留短节流防连点跳题。 */
+  throttleWrap('nextQ', 250);
+  throttleWrap('prevQ', 250);
 
   /* ② 切题后回到顶部：包一层 nextQ/prevQ 不方便（会与节流叠加），
      改成监听题目头变化——题目切换时 .qhead 必然重建，检查其文本是否变了。 */
