@@ -308,6 +308,29 @@ public class MainActivity extends Activity {
 
     /* ==================== App 内自动更新（2026-12-09） ==================== */
     /**
+     * v1.8（G-02 / M-24）：更新桥只接受自家站点 /quiz/app/ 下的 https .apk。
+     * 页面一旦被注入脚本，也不能把任意 URL 交给下载器/安装器。
+     */
+    static boolean isAllowedUpdateUrl(String u) {
+        if (u == null) return false;
+        Uri uri;
+        try {
+            uri = Uri.parse(u);
+        } catch (Exception e) {
+            return false;
+        }
+        if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+        if (!"nanmount-r-ain.cn".equalsIgnoreCase(uri.getHost())) return false;
+        if (uri.getUserInfo() != null) return false;
+        int port = uri.getPort();
+        if (port != -1 && port != 443) return false;
+        String path = uri.getPath();
+        if (path == null || !path.startsWith("/quiz/app/") || !path.endsWith(".apk")) return false;
+        if (path.contains("..")) return false;
+        return true;
+    }
+
+    /**
      * 页面侧调用：window.AppUpdater.install("https://.../app.apk")
      * 下载到 cache，然后交给系统安装器。
      */
@@ -315,6 +338,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void install(final String apkUrl) {
             if (apkUrl == null || apkUrl.isEmpty()) return;
+            if (!isAllowedUpdateUrl(apkUrl)) {
+                Log.w(TAG, "update: rejected non-whitelisted url");
+                notifyJs("error", "更新地址不在白名单内，已拒绝下载");
+                return;
+            }
             Log.i(TAG, "update: start download " + apkUrl);
             updateExecutor.execute(new Runnable() {
                 @Override
@@ -330,6 +358,10 @@ public class MainActivity extends Activity {
                         conn.connect();
                         int code = conn.getResponseCode();
                         if (code != 200) throw new IOException("HTTP " + code);
+                        // 跟随重定向后再核一次最终地址，防止被跳到别的域名
+                        if (!isAllowedUpdateUrl(conn.getURL().toString())) {
+                            throw new IOException("redirect to disallowed url");
+                        }
                         InputStream in = conn.getInputStream();
                         FileOutputStream out = new FileOutputStream(apk);
                         byte[] buf = new byte[8192];

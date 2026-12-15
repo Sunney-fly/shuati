@@ -8,8 +8,8 @@ android {
         applicationId "com.nanmount.shuati"
         minSdk 24
         targetSdk 34
-        versionCode 8
-        versionName "1.7"
+        versionCode 9
+        versionName "1.8"
     }
 
     compileOptions {
@@ -24,6 +24,10 @@ android {
         }
         release {
             minifyEnabled false
+            // v1.8（G-01）：发布非 debuggable 的 release 包；继续用同一张 debug keystore 签名，
+            // 证书指纹不变 → 已装 v1.7 的老用户可以直接覆盖升级、数据保留。
+            debuggable false
+            signingConfig signingConfigs.debug
         }
     }
 
