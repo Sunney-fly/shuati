@@ -420,9 +420,20 @@ textarea.inp{resize:vertical;min-height:88px}
 .mhead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line-2)}
 .mrow{display:grid;grid-template-columns:minmax(0,1fr) 44px;gap:6px;align-items:center;padding:10px 4px 10px 14px;border-top:1px solid var(--line-2);min-width:0}
 .mrow:first-of-type{border-top:0}
+.mrow.batch{grid-template-columns:30px minmax(0,1fr) 44px;padding-left:10px}
+.mchk{width:28px;height:28px;min-height:0;border-radius:8px;border:1.5px solid var(--line);background:var(--surface);color:transparent;font-weight:700;font-size:var(--fs-sm);display:flex;align-items:center;justify-content:center;padding:0;cursor:pointer}
+.mchk.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.batchbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-m);background:var(--surface)}
+.batchbar .grow{flex:1 1 100%;min-width:0;font-size:var(--fs-sm);color:var(--text-2)}
+.batchbar .btn{width:auto;min-height:40px;padding:6px 12px;font-size:var(--fs-sm)}
+.bank-batch-btn{display:block;width:auto;margin-left:auto;min-height:40px;padding:6px 12px;font-size:var(--fs-sm)}
 .mq{font-size:var(--fs-md);font-weight:500;line-height:1.42;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;color:var(--text)}
 .mm{display:flex;flex-wrap:wrap;gap:3px 6px;align-items:center;font-size:var(--fs-xs);color:var(--text-3);margin-top:4px;font-variant-numeric:tabular-nums;line-height:1.4}
 .mm .sample,.mm .marked{color:var(--warn);font-weight:600}
+.kw-hl{background:var(--warn-soft);color:var(--warn);border-radius:3px;padding:0 1px}
+.err-banner{position:fixed;left:10px;right:10px;bottom:76px;z-index:90;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--bad);border-radius:var(--r-m);background:var(--surface);box-shadow:0 6px 24px rgba(0,0,0,.25);font-size:var(--fs-sm);color:var(--text)}
+.err-banner .eb-txt{flex:1 1 100%;min-width:0;word-break:break-word}
+.err-banner .eb-btns{display:flex;gap:6px;margin-left:auto}
 .ma{display:flex;gap:7px;margin-top:10px}
 .ma .btn{flex:1;min-height:44px;font-size:var(--fs-xs);padding:6px 8px}
 .pager{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-top:1px solid var(--line-2)}
@@ -549,7 +560,7 @@ textarea.inp{resize:vertical;min-height:88px}
 </nav>
 
 <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
-<input type="file" id="file" accept=".jsonl,.json,.txt,application/json,text/plain" multiple hidden>
+<input type="file" id="file" accept=".jsonl,.json,.txt,.csv,application/json,text/plain,text/csv" multiple hidden>
 
 <script>
 'use strict';
@@ -729,7 +740,7 @@ const S = {
   examSize: 20, examMins: 20, examCat: '',   // '' = 全部题库
   summary: null, returnTo: null, lastCat: null,
   edit: { draft: null, last: null },                       // 写题草稿 + 上次用过的分类/难度
-  manage: { page: 1, cat: '', kw: '', diff: '', qtype: '', export: null, dl: null, check: null, cloud: null },   // 管理页：页码 / 分类 / 导出 / 服务器下载 / 云端题库状态
+  manage: { page: 1, cat: '', kw: '', diff: '', qtype: '', src: '', batch: false, sel: [], export: null, dl: null, check: null, cloud: null },   // 管理页：页码 / 分类 / 来源 / 批量选择 / 导出 / 云端状态
 };
 let IMPORT_OVERWRITE = true;                               // 导入题库=追加（false），合并导入=同 id 覆盖（true）
 
@@ -738,13 +749,36 @@ const current = () => QM.get(S.queue[S.idx]);
 /* ---------------- toast ---------------- */
 let toastTimer = null;
 // 自绘弹层（2026-12-07）：Android WebView 不支持 confirm()/prompt()，会静默返回 false/null
+// v2.3.0：统一无障碍——Esc 取消、Tab/Shift+Tab 在弹层内循环、关闭后焦点还给原元素
+function bindModalA11y(mask, onCancel, initial) {
+  const onKey = function(e) {
+    if (!mask.isConnected) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onCancel(); return; }
+    if (e.key !== 'Tab') return;
+    const f = [...mask.querySelectorAll('button,input,textarea,select,[tabindex]')].filter(el => !el.disabled && el.offsetParent !== null);
+    if (!f.length) return;
+    const i = f.indexOf(document.activeElement);
+    if (e.shiftKey) { if (i <= 0) { e.preventDefault(); f[f.length - 1].focus(); } }
+    else if (i === f.length - 1 || i < 0) { e.preventDefault(); f[0].focus(); }
+  };
+  document.addEventListener('keydown', onKey, true);
+  setTimeout(function() { try { (initial || mask.querySelector('[data-r="0"]') || mask.querySelector('button'))?.focus(); } catch (e) {} }, 30);
+  return function() { document.removeEventListener('keydown', onKey, true); };
+}
 function askConfirm(msg) {
   return new Promise(resolve => {
+    const prevFocus = document.activeElement;
     const mask = document.createElement('div');
     mask.className = 'modal-mask';
-    mask.innerHTML = '<div class="modal-box"><div class="modal-msg">' + esc(msg) + '</div>' +
+    mask.innerHTML = '<div class="modal-box" role="dialog" aria-modal="true"><div class="modal-msg">' + esc(msg) + '</div>' +
       '<div class="modal-btns"><button class="btn ghost" data-r="0">取消</button><button class="btn primary" data-r="1">确定</button></div></div>';
-    const done = v => { mask.remove(); resolve(v); };
+    let cleanup = function() {};
+    const done = v => {
+      cleanup(); mask.remove();
+      try { if (prevFocus && prevFocus.focus) prevFocus.focus(); } catch (e) {}
+      resolve(v);
+    };
+    cleanup = bindModalA11y(mask, () => done(false), mask.querySelector('[data-r="0"]'));
     mask.addEventListener('click', e => {
       const b = e.target.closest('[data-r]');
       if (b) done(b.dataset.r === '1');
@@ -754,16 +788,23 @@ function askConfirm(msg) {
 }
 function askInput(msg, def) {
   return new Promise(resolve => {
+    const prevFocus = document.activeElement;
     const mask = document.createElement('div');
     mask.className = 'modal-mask';
-    mask.innerHTML = '<div class="modal-box"><div class="modal-msg">' + esc(msg) + '</div>' +
-      '<input class="inp" value="' + esc(def == null ? '' : String(def)) + '" />' +
+    mask.innerHTML = '<div class="modal-box" role="dialog" aria-modal="true"><div class="modal-msg">' + esc(msg) + '</div>' +
+      '<input class="inp" value="' + esc(def == null ? '' : String(def)) + '" aria-label="输入内容" />' +
       '<div class="modal-btns"><button class="btn ghost" data-r="0">取消</button><button class="btn primary" data-r="1">确定</button></div></div>';
     const inp = mask.querySelector('input');
-    const done = v => { mask.remove(); resolve(v); };
+    const maskDone = v => {
+      cleanup(); mask.remove();
+      try { if (prevFocus && prevFocus.focus) prevFocus.focus(); } catch (e) {}
+      resolve(v);
+    };
+    let cleanup = function() {};
+    cleanup = bindModalA11y(mask, () => maskDone(null), inp);
     mask.addEventListener('click', e => {
       const b = e.target.closest('[data-r]');
-      if (b) done(b.dataset.r === '1' ? inp.value : null);
+      if (b) maskDone(b.dataset.r === '1' ? inp.value : null);
     });
     document.body.appendChild(mask);
     setTimeout(() => inp.focus(), 60);
@@ -1397,7 +1438,7 @@ function checkAchievements() {
 }
 
   /* ==================== App 内自动更新（2026-12-09） ==================== */
-var APP_VERSION = '2.1.3';   // 每次发版改这里
+var APP_VERSION = '2.4.1';   // 每次发版改这里
   var UPDATE_URL = 'https://nanmount-r-ain.cn/quiz/app/version.json';
   var REPO_URL = 'https://github.com/Sunney-fly/shuati';          // 开源源码 / 更新日志
   var FEEDBACK_URL = 'https://nanmount-r-ain.cn/quiz/feedback.html?v=' + encodeURIComponent(APP_VERSION);  // 意见与需求
@@ -1630,6 +1671,62 @@ function parseBank(text) {
     const n = normalizeQ(o);
     if (n) items.push(n); else errs.push(`第 ${i + 1} 行缺少 q 字段`);
   });
+  return { items, errs };
+}
+
+/* v2.1.9：CSV 导入（兼容本 App 导出的 18 列模板，也支持逗号/制表符、引号内换行、BOM） */
+function parseCSVTable(text) {
+  const s = String(text || '').replace(/^\uFEFF/, '');
+  const rows = []; let row = [], cur = '', q = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) {
+      if (c === '"') { if (s[i + 1] === '"') { cur += '"'; i++; } else q = false; }
+      else cur += c;
+    } else if (c === '"' && cur === '') q = true;
+    else if (c === ',') { row.push(cur); cur = ''; }
+    else if (c === '\r' && s[i + 1] === '\n') { row.push(cur); rows.push(row); row = []; cur = ''; i++; }
+    else if (c === '\n' || c === '\r') { row.push(cur); rows.push(row); row = []; cur = ''; }
+    else cur += c;
+  }
+  if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+  return rows;
+}
+function parseCSVBank(text) {
+  const items = [], errs = [];
+  let rows = parseCSVTable(text).filter(r => r.some(c => String(c).trim() !== ''));
+  if (rows.length < 2) return { items, errs: ['CSV 至少要有表头和 1 行题目'] };
+  const head = rows[0].map(h => String(h || '').trim().toLowerCase());
+  const find = function(names) { for (const n of names) { const i = head.indexOf(n); if (i >= 0) return i; } return -1; };
+  const map = {
+    id: find(['id', '题号']), cat: find(['cat', '分类']), sub: find(['sub', '子类', '章节']),
+    qtype: find(['qtype', '题型']), q: find(['q', '题干', '题目']), answer: find(['answer', '答案', '正确答案']),
+    a: find(['a', '解析']), difficulty: find(['difficulty', '难度']), tags: find(['tags', '标签']), source: find(['source', '来源'])
+  };
+  const optCols = {};
+  head.forEach(function(h, i) {
+    const m = /^(?:option|选项)\s*([a-h])$/.exec(h);
+    if (m) optCols[m[1].toUpperCase()] = i;
+  });
+  if (map.q < 0) return { items, errs: ['CSV 缺少题干列 q（请使用导出的 CSV 模板）'] };
+  for (let ri = 1; ri < rows.length; ri++) {
+    const r = rows[ri];
+    const cell = function(k) { return map[k] >= 0 && r[map[k]] != null ? String(r[map[k]]).trim() : ''; };
+    const q = cell('q');
+    if (!q) { errs.push(`第 ${ri + 1} 行缺少题干`); continue; }
+    const opts = [];
+    ['A','B','C','D','E','F','G','H'].forEach(function(k) { if (optCols[k] != null) { const v = String(r[optCols[k]] || '').trim(); if (v !== '') opts.push(v); } });
+    let qtypeRaw = cell('qtype').toLowerCase();
+    const qtype = ['choice','qa','code'].includes(qtypeRaw) ? qtypeRaw : (opts.length ? 'choice' : 'qa');
+    let answer = cell('answer');
+    if (qtype === 'choice') answer = answer.toUpperCase().replace(/[^A-Z]/g, '');
+    const tags = cell('tags').split(/[|,，;；]+/).map(x => x.trim()).filter(Boolean);
+    const n = normalizeQ({
+      id: cell('id') || undefined, cat: cell('cat'), sub: cell('sub'), qtype: qtype, q: q,
+      options: opts, answer: answer, a: cell('a'), difficulty: cell('difficulty'), tags: tags, source: cell('source')
+    });
+    if (n) items.push(n); else errs.push(`第 ${ri + 1} 行无法识别`);
+  }
   return { items, errs };
 }
 
@@ -2104,6 +2201,13 @@ async function todaySeconds() {
   const cur = await dbGet('days', dayKey());
   return (cur && cur.sec) || 0;
 }
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(2) + ' GB';
+}
 function fmtSec(sec) {
   if (sec < 60) return sec + ' 秒';
   const m = Math.floor(sec / 60);
@@ -2160,6 +2264,55 @@ function trend30() {
   });
   return { sum: sum, weeks: weeks };
 }
+// v2.2.3：未来 7 天到期预测（按自然日；已到期统一计入今天；未安排的不计）
+function reviewForecast() {
+  const have = new Set(QIDX.map(x => x.id));
+  const now = Date.now();
+  const base = new Date(); base.setHours(0, 0, 0, 0);
+  const start = base.getTime();
+  const labels = [];
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(start); d.setDate(d.getDate() + i);
+    labels.push(i === 0 ? '今天' : (d.getMonth() + 1) + '/' + d.getDate());
+  }
+  const buckets = [0, 0, 0, 0, 0, 0, 0];
+  let dueNow = 0, total = 0;
+  for (const r of R.values()) {
+    if (!r.nextRev || !have.has(r.id)) continue;
+    if (r.nextRev <= now) { buckets[0]++; dueNow++; continue; }
+    const d = new Date(r.nextRev);
+    const day = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime();
+    const idx = Math.round((day - start) / 86400000);
+    if (idx >= 0 && idx < 7) buckets[idx]++;
+  }
+  total = buckets.reduce((a, b) => a + b, 0);
+  return { buckets: buckets, labels: labels, total: total, dueNow: dueNow };
+}
+// v2.2.4：供进度页迷你柱状图使用的近 30 天逐日作答量
+function trendDays30() {
+  return lastNDays(30).map(function(d) { return { k: d.k, label: d.label, n: d.n || 0 }; });
+}
+// v2.2.5：本周（周一到今天）学习摘要
+function thisWeekStats() {
+  const now = new Date();
+  const dow = (now.getDay() + 6) % 7;   // 周一=0
+  const days = [];
+  for (let i = 0; i <= dow; i++) {
+    const d = new Date(now); d.setDate(now.getDate() - (dow - i));
+    const k = dayKey(d), a = DAYACC[k] || { cor: 0, cn: 0 };
+    days.push({ k: k, label: (d.getMonth() + 1) + '/' + d.getDate(), n: DAYS[k] || 0,
+                sec: Number(DAYSEC[k]) || 0, cor: a.cor || 0, cn: a.cn || 0 });
+  }
+  let n = 0, sec = 0, cor = 0, cn = 0, active = 0, best = null;
+  const goal = dailyGoal();
+  days.forEach(function(d) {
+    n += d.n; sec += d.sec; cor += d.cor; cn += d.cn;
+    if (d.n > 0 || d.sec > 0) active++;
+    if (!best || d.n > best.n) best = d;
+  });
+  return { days: days, n: n, sec: sec, cor: cor, cn: cn, active: active, elapsed: days.length,
+           goal: goal, hit: days.filter(d => d.n >= goal).length, best: best };
+}
 function streakDays() {
   let n = 0; const d = new Date();
   if (!DAYS[dayKey(d)]) d.setDate(d.getDate() - 1);
@@ -2199,8 +2352,23 @@ function wrongList() {
   const have = new Set(QIDX.map(x => x.id));
   const arr = [...R.values()].filter(r => r.inWrong && have.has(r.id));
   if (wrongSort() === 'times') arr.sort((a, b) => (b.wrong || 0) - (a.wrong || 0) || (b.ts || 0) - (a.ts || 0));
+  else if (wrongSort() === 'due') arr.sort((a, b) => ((a.nextRev || Infinity) - (b.nextRev || Infinity)) || ((a.ts || 0) - (b.ts || 0)));
   else arr.sort((a, b) => (b.ts || 0) - (a.ts || 0));
   return arr;
+}
+// v2.2.1：错题本按关键词筛（空格分词 AND；题干 / 分类 / 子类 / 标签，正文能取到就用正文）
+function wrongFiltered() {
+  const kw = String(S.wrongKw || '').trim().toLowerCase();
+  const list = wrongList();
+  if (!kw) return list;
+  const idxMap = new Map(QIDX.map(x => [x.id, x]));
+  const words = kw.split(/\s+/);
+  return list.filter(function(r) {
+    const ix = idxMap.get(r.id) || {};
+    const q = QM.get(r.id);
+    const hay = [(q && q.q) || ix.q || '', ix.cat || '', ix.sub || '', (ix.tags || []).join(' ')].join(' ').toLowerCase();
+    return words.every(w => hay.includes(w));
+  });
 }
 
 /* ---------------- 视图 ---------------- */
@@ -2288,6 +2456,7 @@ function viewHome() {
     <div class="goal-box">
       <div class="daily-bar"><i style="width:${pctv}%"></i></div>
       <div class="daily-f"><span class="hint">${hit ? '今日目标已达成' : '还差 ' + (goal - done) + ' 题'}</span><button class="linkbtn" data-act="goal-edit">改目标</button></div>
+      <div class="hint" id="home-study-sec" style="margin-top:6px">今日已学 —</div>
     </div>
     ${due.length ? `<div class="card due-card home-due"><div><b>今天该复习 ${due.length} 题</b><div class="hint">全部到期题（错题 ${dueWrong} 道）· 1 / 2 / 4 / 7 / 15 / 30 天间隔</div></div><button class="btn sm primary" data-act="rev-run">开始复习</button></div>` : ''}
     ${importCard}
@@ -2387,7 +2556,10 @@ function viewQuiz() {
     ${body}
     ${verdict}
     ${explain}
-    <div class="card pad"><div class="hd" style="margin-bottom:6px">我的笔记${hasNote(q.id) ? ' · 已记' : ''}</div><textarea class="inp note-ta" data-note-id="${esc(q.id)}" placeholder="记下你的理解、易错点、口诀…（自动保存）">${esc(noteOf(q.id))}</textarea></div>
+    <details class="fold note-fold" data-native>
+      <summary>记一笔${hasNote(q.id) ? ' · 已有笔记' : ''}</summary>
+      <div style="padding-top:8px"><textarea class="inp note-ta" data-note-id="${esc(q.id)}" placeholder="记下你的理解、易错点、口诀…（自动保存）">${esc(noteOf(q.id))}</textarea></div>
+    </details>
     ${answered ? `<div class="sticky-actions"><button class="btn primary" data-act="next">${S.idx + 1 >= total ? '完成本轮' : '下一题'} →</button></div>` : ''}
     <div class="hint" style="text-align:center;margin-top:0">${S.returnTo === 'wrong' ? '错题重做：答对会自动移出错题本' : '答错自动进错题本'}</div>
   </div>`;
@@ -2409,7 +2581,9 @@ function viewSummary() {
 }
 
 function viewWrong() {
-  const list = wrongList();
+  const allList = wrongList();
+  const list = wrongFiltered();
+  const kwActive = !!String(S.wrongKw || '').trim();
   const due = dueReview();
   const dueWrong = due.filter(function(r) { return r.inWrong; }).length;
   // v2.0（XC-03 配套）：正文按需补载，载完再渲染一次。错题本以 QIDX 为准，不因 QM 窗口变化而少算。
@@ -2427,22 +2601,36 @@ function viewWrong() {
     </div>` : '';
   const runAll = list.length
     ? `<div class="wrong-tools">
-        <button class="btn ${due.length ? '' : 'primary'}" data-act="wrong-run">只刷这 ${list.length} 道错题</button>
+        ${dueWrong ? `<button class="btn ${due.length === dueWrong ? 'primary' : ''}" data-act="wrong-due-run">只刷到期的 ${dueWrong} 道错题</button>` : ''}
+        <button class="btn ${dueWrong ? '' : 'primary'}" data-act="wrong-run">只刷这 ${list.length} 道错题</button>
+        <button class="btn ghost" data-act="export-wrong">导出当前 ${list.length} 道错题为 JSONL</button>
         <div class="sortseg">
           <button class="chip ${wrongSort() === 'recent' ? 'on' : ''}" data-act="w-sort" data-v="recent">最近答错</button>
           <button class="chip ${wrongSort() === 'times' ? 'on' : ''}" data-act="w-sort" data-v="times">错误次数</button>
+          <button class="chip ${wrongSort() === 'due' ? 'on' : ''}" data-act="w-sort" data-v="due">到期优先</button>
         </div>
       </div>` : '';
-  if (!list.length) {
+  if (!allList.length) {
     return `<div class="view">
       <div class="page-h"><h1>错题</h1></div>
       ${dueBox}
       <div class="card pad empty"><div class="empty-h">没有错题</div><p class="empty-b">答错的题会自动出现在这里，答对后自动移除。</p></div>
       <a class="btn primary" href="#/home">去刷题</a></div>`;
   }
+  const kwBox = `<input class="inp" id="w-kw" type="search" placeholder="搜错题题干 / 分类 / 标签（空格分词）" value="${esc(S.wrongKw || '')}" />`;
+  const expBox = S.wrongExport ? `<div class="card okbox"><div class="ok-h">错题导出 · ${S.wrongExport.count} 题</div><div class="ok-b">文件名 <code>${esc(S.wrongExport.name)}</code>。可用「导入题库」再导入；不会改变错题本。</div></div>` : '';
+  if (!list.length) {
+    return `<div class="view">
+      <div class="page-h"><h1>错题</h1><span class="sub">${allList.length} 题 · 答对自动移出</span></div>
+      ${dueBox}${kwBox}
+      <div class="card pad empty"><div class="empty-h">没有匹配的错题</div><p class="empty-b">换个关键词，或清空搜索看全部 ${allList.length} 道错题。</p>
+        <button class="btn sm" data-act="w-kw-clear">清空搜索</button></div>
+      <button class="btn" data-act="wrong-all-run">只刷全部 ${allList.length} 道错题</button>
+    </div>`;
+  }
   return `<div class="view">
-    <div class="page-h"><h1>错题</h1><span class="sub">${list.length} 题 · 答对自动移出</span></div>
-    ${dueBox}
+    <div class="page-h"><h1>错题</h1><span class="sub">${kwActive ? list.length + ' / ' + allList.length + ' 题' : allList.length + ' 题'} · 答对自动移出</span></div>
+    ${dueBox}${kwBox}${expBox}
     ${runAll}
     <div class="wlist">${list.map(r => {
       const q = QM.get(r.id);
@@ -2451,7 +2639,7 @@ function viewWrong() {
       const sub = q ? q.sub : (ix ? ix.sub : '');
       return `<div class="card witem">
         <button class="wmain" data-act="redo" data-id="${esc(r.id)}">
-          <span class="wq">${q ? esc(q.q) : '<span class="hint">（正文载入中…）</span>'}</span>
+          <span class="wq">${q ? highlightText(q.q, S.wrongKw) : '<span class="hint">（正文载入中…）</span>'}</span>
           <span class="wm"><span class="wcat">${esc(cat)}${sub ? ' · ' + esc(sub) : ''}</span><span>·</span><span>错 <em>${esc(String(r.wrong == null ? 0 : r.wrong))}</em> 次</span><span class="rev-tag ${r.nextRev && r.nextRev <= Date.now() ? 'due' : ''}">${revLabel(r)}</span><span class="wredo">重做 ›</span></span>
         </button>
         <details class="wmore">
@@ -2752,7 +2940,8 @@ function viewExamHist() {
       <div><b>${fmtMs(used * 1000)}</b><div class="hint">用时</div></div>
     </div></div>
     ${rows || '<div class="hint">这次考试没有可回看的题目。</div>'}
-    <button class="btn ghost" data-act="exam-hist-back" style="margin-top:10px">回进度</button>
+    <button class="btn bad" data-act="exam-hist-del" data-id="${esc(h.id)}" style="margin-top:10px">删除这次记录</button>
+    <button class="btn ghost" data-act="exam-hist-back" style="margin-top:8px">回进度</button>
   </div>`;
 }
 
@@ -2781,7 +2970,12 @@ function viewStats() {
   }).join('') : '<p class="hint" style="margin:0">还没有模考记录。完成一次模拟考试后，这里可以回看成绩与每题答案。</p>';
   // v2.1.3：掌握度分布 + 近 30 天 / 4 周趋势
   const ms = masteryStats();
+  const fc = reviewForecast();
+  const wk = thisWeekStats();
+  const wkMins = Math.round(wk.sec / 60);
   const tr = trend30();
+  const trendDays = trendDays30();
+  const trendMax = Math.max(1, ...trendDays.map(d => d.n));
   const trendMins = Math.round(tr.sum.sec / 60);
   const trendRows = tr.weeks.map(function(w) {
     const mins = Math.round(w.sec / 60);
@@ -2816,6 +3010,22 @@ function viewStats() {
       </div>
       <p class="hint" style="margin:10px 0 0">连续答对 1 次入门、2–3 次熟悉、4 次及以上已掌握；答错重置为待巩固。</p>
     </div>
+    <div class="card pad">
+      <div class="sec-h"><b>未来 7 天复习</b><span class="hint">按到期日 · 共 ${fc.total} 题</span></div>
+      <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:3px;text-align:center;font-variant-numeric:tabular-nums">
+        ${fc.buckets.map((c, i) => `<div><b style="display:block;font-size:var(--fs-lg);${i === 0 && c ? 'color:var(--warn)' : ''}">${c}</b><span class="hint">${fc.labels[i]}</span></div>`).join('')}
+      </div>
+      <p class="hint" style="margin:10px 0 0">今天含已到期 ${fc.dueNow} 题；未安排的题不计入预测。</p>
+    </div>
+    <div class="card pad">
+      <div class="sec-h"><b>本周学习</b><span class="hint">周一至今 · ${wk.active}/${wk.elapsed} 天有记录</span></div>
+      <div class="stats" style="margin:0 0 10px" aria-label="本周学习汇总">
+        <div><b>${wk.n}</b><span>作答次数</span></div>
+        <div><b>${wkMins}</b><span>学习分钟</span></div>
+        <div><b>${wk.cn ? pct(wk.cor, wk.cn) : '—'}</b><span>正确率</span></div>
+      </div>
+      <p class="hint" style="margin:0">每日目标 ${wk.goal} 题 · 已达成 ${wk.hit} 天${wk.best && wk.best.n > 0 ? ' · 单日最多 ' + wk.best.label + ' ' + wk.best.n + ' 题' : ''}</p>
+    </div>
     <div class="card" style="padding:14px 0 4px;overflow:hidden">
       <div class="sec-h" style="padding:0 14px"><b>近 30 天</b><span class="hint">有记录 ${tr.sum.active} 天</span></div>
       <div class="stats" style="margin:0 14px 12px" aria-label="近 30 天汇总">
@@ -2823,6 +3033,10 @@ function viewStats() {
         <div><b>${trendMins}</b><span>学习分钟</span></div>
         <div><b>${tr.sum.cn ? pct(tr.sum.cor, tr.sum.cn) : '—'}</b><span>正确率</span></div>
       </div>
+      <div class="trend-bars" style="display:flex;align-items:flex-end;gap:2px;height:56px;margin:0 14px 4px" aria-label="近 30 天每日作答量">
+        ${trendDays.map(d => `<i class="trend-bar" title="${d.label} · ${d.n} 次" style="display:block;flex:1;min-width:0;height:${Math.max(3, Math.round(d.n / trendMax * 100))}%;background:${d.n ? 'var(--accent)' : 'var(--line-2)'};border-radius:2px 2px 0 0;opacity:${d.n ? 1 : 0.55}"></i>`).join('')}
+      </div>
+      <div class="hint" style="display:flex;justify-content:space-between;padding:0 14px 10px"><span>${trendDays[0].label}</span><span>每日作答 · 近 30 天</span><span>${trendDays[29].label}</span></div>
       <div class="sec-h" style="padding:0 14px"><b>4 周对比</b><span class="hint">每 7 天一段</span></div>
       ${tr.sum.active ? `<table class="tbl"><tr><th>时段</th><th class="r">作答</th><th class="r">学习</th><th class="r">正确率</th></tr>${trendRows}</table>` : '<p class="hint" style="padding:0 14px 10px;margin:0">最近 30 天还没有学习记录。</p>'}
       <p class="hint" style="padding:0 14px 10px;margin:0">正确率只统计 v2.1.2 起有每日对错记录的作答；更早的数据只有作答量和学习时长。</p>
@@ -2853,6 +3067,7 @@ function viewStats() {
     </details>
     <details class="fold" data-native><summary>模考记录${hist.length ? ' · ' + hist.length + ' 次' : ''}</summary>
       <div class="card rows">${histRows}</div>
+      ${hist.length ? `<button class="btn sm bad" data-act="exam-hist-clear" style="margin:0 14px 10px;width:calc(100% - 28px)">清空全部模考记录（${hist.length} 次）</button>` : ''}
     </details>
     <details class="fold" data-native><summary>累计数据</summary>
       <div class="card rows">
@@ -3069,7 +3284,7 @@ async function upsertQuestion(q) {
   await dbPut('questions', q);
   QM.set(q.id, q);                                   // 正文窗口立即有它，刷题页不用刷新
   const idx = { id: q.id, cat: q.cat, sub: q.sub, qtype: q.qtype, difficulty: q.difficulty, scope: q.scope || '',
-                q: String(q.q || ''), tags: (q.tags || []).slice(0, 4) };
+                q: String(q.q || ''), tags: (q.tags || []).slice(0, 4), source: q.source || '' };
   const k = QIDX.findIndex(x => x.id === q.id);
   if (k >= 0) QIDX[k] = idx; else QIDX.push(idx);    // 索引同步，首页统计/队列立刻正确
   QIDX.sort((a, b) => byCatZh(a, b) || String(a.id).localeCompare(String(b.id)));
@@ -3199,14 +3414,32 @@ function manageCats() {
   return [...m.entries()].sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0]), 'zh-Hans-CN'));
 }
 
+// v2.3.2：安全高亮搜索关键词（先切原串再逐段 esc，正则元字符按字面匹配）
+function highlightText(text, kw) {
+  const s = String(text == null ? '' : text);
+  const words = String(kw || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return esc(s);
+  const re = new RegExp('(' + words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi');
+  return s.split(re).map((part, i) => i % 2 ? '<mark class="kw-hl">' + esc(part) + '</mark>' : esc(part)).join('');
+}
+function manageSources() {
+  const m = new Map();
+  for (const x of QIDX) {
+    const s = isSampleQ(x) ? '示例' : (x.source || '未标');
+    m.set(s, (m.get(s) || 0) + 1);
+  }
+  return [...m.entries()].sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0]), 'zh-Hans-CN'));
+}
 function managePage() {
     // 2026-12-06 审查修复：11k 题没搜索等于没法用；关键词只搜 QIDX 轻量字段，不碰正文
     const kw = (S.manage.kw || '').trim().toLowerCase();
     const diff = S.manage.diff || '';
     const qt = S.manage.qtype || '';
+    const src = S.manage.src || '';
     let arr = QIDX.filter(x => !S.manage.cat || x.cat === S.manage.cat);
     if (diff) arr = arr.filter(x => ((x.difficulty || 'unknown')) === diff);
     if (qt) arr = arr.filter(x => (x.qtype || '') === qt);
+    if (src) arr = arr.filter(x => (isSampleQ(x) ? '示例' : (x.source || '未标')) === src);
     if (kw) arr = arr.filter(x => {
       const hay = ((x.q || '') + ' ' + (x.cat || '') + ' ' + (x.sub || '') + ' ' + ((x.tags || []).join(' '))).toLowerCase();
       return kw.split(/\s+/).every(w => hay.includes(w));
@@ -3313,6 +3546,7 @@ function viewMeAccount() {
   </div>`;
   return `<div class="view">
     ${meHead('账号与解锁')}
+    ${offlineNotice()}
     ${accountBox}
     <a class="btn" href="#/me/sync">学习档案 · 换手机不丢记录 →</a>
     <p class="hint" style="margin:0">登录后可同步错题、笔记、收藏、每日目标与学习天数到自己的账号；不公开、不生成分享码。加密题库是可选功能，需要单独的激活码。</p>
@@ -3326,6 +3560,7 @@ function viewMeSync() {
   var syncBox = `<div class="card pad">
     <div class="sec-h"><b>学习档案</b><span class="chip ${_hasTok ? 'on' : ''}">${_hasTok ? '账号：' + esc(accountUser() || '') : '未登录'}</span></div>
     <p class="hint" style="margin:0 0 10px">换手机不丢：错题、笔记、收藏、每日目标、学习天数都同步到你自己账号。只传学习记录，不传题库正文；不公开、不生成分享码。</p>
+    <p class="hint" id="sync-last" style="margin:0 0 8px">上次同步到云端：${(() => { const t = Number(META.archiveSyncedAt) || 0; if (!t) return '还没有同步过'; const d = new Date(t); const p = n => String(n).padStart(2, '0'); return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()); })()}</p>
     ${_sync ? `<div class="hint" style="margin-bottom:8px${_sync.state === 'error' ? ';color:var(--bad)' : ''}">${esc(_sync.msg || '')}</div>` : ''}
     <div class="stack">
       <button class="btn primary" data-act="sync-push" ${_hasTok ? '' : 'disabled'}>同步到云端（先合并再上传）</button>
@@ -3347,9 +3582,14 @@ function viewMeBank() {
   const cats = manageCats();
   const cur = S.manage.cat;
   const { arr, pages, p, ids, per } = managePage();
+  const batch = !!S.manage.batch;
+  const sel = new Set(batch ? (S.manage.sel || []).filter(id => QIDX.some(x => x.id === id)) : []);
+  const pageAll = ids.length > 0 && ids.every(id => sel.has(id));
+  const filteredAll = arr.length > 0 && arr.every(x => sel.has(x.id));
   const diffOpts = [['', '全部难度'], ['easy', '简单'], ['medium', '中等'], ['hard', '困难'], ['unknown', '未标']];
   const qtOpts = [['', '全部题型'], ['choice', '选择题'], ['qa', '问答题'], ['code', '编程题']];
-  const hasFilter = S.manage.kw || S.manage.diff || S.manage.qtype;
+  const hasFilter = S.manage.kw || S.manage.diff || S.manage.qtype || S.manage.src;
+  const srcs = manageSources();
   const rows = ids.map((id, n) => {
     const ix = QIDX.find(x => x.id === id);
     if (!ix) return '';
@@ -3358,10 +3598,11 @@ function viewMeBank() {
     const diff = DIFF_ZH[ix.difficulty] || ix.difficulty || '';
     const mk = isMarked(id) ? ' · <b class="marked">?</b>' : '';
     const sample = isSampleQ(ix) ? ' · <span class="sample">示例</span>' : '';
-    return `<div class="mrow" data-id="${esc(id)}">
+    return `<div class="mrow${batch ? ' batch' : ''}" data-id="${esc(id)}">
+      ${batch ? `<button class="mchk ${sel.has(id) ? 'on' : ''}" data-act="m-sel" data-id="${esc(id)}" aria-label="${sel.has(id) ? '取消选择' : '选择'}这道题" aria-pressed="${sel.has(id)}">✓</button>` : ''}
       <div>
-        <div class="mq">${esc(q ? q.q : '（正文载入中…）')}</div>
-        <div class="mm"><span>#${(p - 1) * per + n + 1} · ${tl}${diff ? ' · ' + esc(diff) : ''}${mk}${sample}</span><span>${esc(ix.cat)}${ix.sub ? ' · ' + esc(ix.sub) : ''}</span></div>
+        <div class="mq">${q ? highlightText(q.q, S.manage.kw) : '（正文载入中…）'}</div>
+        <div class="mm"><span>#${(p - 1) * per + n + 1} · ${tl}${diff ? ' · ' + esc(diff) : ''}${mk}${sample}${(!sample && ix.source) ? ' · ' + esc(ix.source) : ''}</span><span>${esc(ix.cat)}${ix.sub ? ' · ' + esc(ix.sub) : ''}</span></div>
       </div>
       <details class="rowmore">
         <summary aria-label="更多操作">···</summary>
@@ -3383,10 +3624,21 @@ function viewMeBank() {
     ${meHead('题库', `<a class="btn btn-new" href="#/edit" aria-label="新建题目"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建</a>`)}
     ${total ? `<input class="inp" id="m-kw" type="search" placeholder="搜题干 / 分类 / 标签（空格分词）" value="${esc(S.manage.kw || '')}" />
     <div class="bank-sum"><span>共 ${total} 题${samples ? ' · 示例 ' + samples + ' 道' : ''} · ${cats.length} 个分类</span><span>${arr.length} 条结果${arr.length ? ' · ' + ((p - 1) * per + 1) + '–' + Math.min(arr.length, p * per) : ''}</span></div>
+    ${batch ? `<div class="batchbar" aria-label="批量管理">
+      <div class="grow">已选 <b>${sel.size}</b> 题 · 本页 ${ids.length} 题</div>
+      <button class="btn sm" data-act="m-batch-all">${pageAll ? '取消本页' : '全选本页'}</button>
+      <button class="btn sm" data-act="m-batch-all-filtered">${filteredAll ? '取消全选(' + arr.length + ')' : '全选筛选(' + arr.length + ')'}</button>
+      <button class="btn sm" data-act="m-batch-clear" ${sel.size ? '' : 'disabled'}>清空</button>
+      <button class="btn sm" data-act="m-batch-move" ${sel.size ? '' : 'disabled'}>改分类</button>
+      <button class="btn sm" data-act="m-batch-tag" ${sel.size ? '' : 'disabled'}>加标签</button>
+      <button class="btn sm bad" data-act="m-batch-del" ${sel.size ? '' : 'disabled'}>删除所选</button>
+      <button class="btn sm ghost" data-act="m-batch-toggle">退出</button>
+    </div>` : `<button class="btn sm ghost bank-batch-btn" data-act="m-batch-toggle">批量选择</button>`}
     <div class="chips"><button class="chipcat ${!cur ? 'on' : ''}" data-act="mcat" data-cat="">全部 · ${total}</button>${cats.map(([c, n]) => `<button class="chipcat ${cur === c ? 'on' : ''}" data-act="mcat" data-cat="${esc(c)}">${esc(c)} · ${n}</button>`).join('')}</div>
     <div class="filters">${diffOpts.map(([v, t]) => `<button class="chip ${S.manage.diff === v ? 'on' : ''}" data-act="m-diff" data-v="${v}">${t}</button>`).join('')}${qtOpts.map(([v, t]) => `<button class="chip ${S.manage.qtype === v ? 'on' : ''}" data-act="m-qtype" data-v="${v}">${t}</button>`).join('')}${hasFilter ? '<button class="chip" data-act="m-reset">重置筛选</button>' : ''}</div>
+    ${srcs.length > 1 ? `<div class="filters"><span class="hint" style="align-self:center;white-space:nowrap">来源</span>${srcs.map(([s, n]) => `<button class="chip ${S.manage.src === s ? 'on' : ''}" data-act="m-src" data-v="${esc(s)}">${esc(s)} · ${n}</button>`).join('')}</div>` : ''}
     <div class="card bank-list">
-      ${rows || '<div class="empty" style="padding:24px"><div class="empty-h">没有匹配的题</div><p class="empty-b">试试清空筛选。</p></div>'}
+      ${rows || `<div class="empty" style="padding:24px"><div class="empty-h">没有匹配的题</div><p class="empty-b">${hasFilter ? '试试清空关键词和筛选条件，或到「我的 → 导入导出」加题。' : '这个分类还没有题。'}</p>${hasFilter ? '<button class="btn sm primary" data-act="m-reset">清空筛选</button>' : ''}</div>`}
       ${pager}
     </div>` : `<div class="card pad empty"><div class="empty-h">题库还是空的</div><p class="empty-b">点右上角「新建」写第一道题，或到「导入导出」导入现成题库。</p></div><a class="btn primary" href="#/edit">新建第一道题</a>`}
     ${cats.length ? `<details class="fold" data-native><summary>分库管理 · ${cats.length} 个分类</summary>
@@ -3419,13 +3671,19 @@ function viewMeImport() {
     ${meHead('导入导出')}
     <div class="card pad">
       <div class="subhead">导入题库</div>
-      <p class="hint" style="margin:0 0 10px">导入题库只加新题；合并导入会对同 id 的旧题直接覆盖。Word 支持 .docx / .txt / .md。</p>
+      <p class="hint" style="margin:0 0 10px">导入题库只加新题；合并导入会对同 id 的旧题直接覆盖。支持 JSONL / JSON / TXT / CSV（可先导出 CSV 模板）；Word 支持 .docx / .txt / .md。</p>
       <div class="stack">
-        <button class="btn primary" data-act="import">导入题库（JSONL / JSON / TXT）</button>
+        <button class="btn primary" data-act="import">导入题库（JSONL / JSON / TXT / CSV）</button>
         <button class="btn" data-act="merge">合并导入（同 id 覆盖）</button>
         <button class="btn" data-act="docx-pick-home">从 Word 批量导入（.docx）</button>
         <input type="file" id="docx-file-home" accept=".docx,.txt,.md" hidden />
       </div>
+    </div>
+    <div class="card pad">
+      <div class="subhead">粘贴文本导入</div>
+      <p class="hint" style="margin:0 0 8px">把一行一个 JSON（或 JSON 数组）直接粘进来，只加新题；同 id 已存在会跳过。适合从电脑或聊天窗口里拷几道题。</p>
+      <textarea class="inp" id="paste-text" rows="5" placeholder='一行一题，例如：&#10;{"id":"my-1","q":"1+1=?","options":["1","2"],"answer":"B","a":"基础运算"}'></textarea>
+      <button class="btn primary" data-act="import-paste" style="margin-top:8px">导入粘贴内容</button>
     </div>
     ${exportBox}
     <div class="card pad">
@@ -3434,13 +3692,20 @@ function viewMeImport() {
       <div class="stack">
         <button class="btn" data-act="export-all">导出全部为 JSONL</button>
         <button class="btn" data-act="export-cat" ${cur ? '' : 'disabled'}>导出当前分类（${cur ? esc(cur) : '未选'}）</button>
+        <button class="btn" data-act="export-csv-all">导出全部为 CSV</button>
+        <button class="btn" data-act="export-csv-cat" ${cur ? '' : 'disabled'}>导出当前分类为 CSV（${cur ? esc(cur) : '未选'}）</button>
       </div>
-      <p class="hint" style="margin:8px 0 0">${cur ? '当前分类：' + esc(cur) + '。' : '先在「题库管理」点选一个分类，再回来导出该分类。'}</p>
+      <p class="hint" style="margin:8px 0 0">${cur ? '当前分类：' + esc(cur) + '。' : '先在「题库管理」点选一个分类，再回来导出该分类。'}CSV 可用 Excel / WPS 打开，选项拆成列，适合批量整理。</p>
     </div>
   </div>`;
 }
 
 /* ---------- 我的 → 云端题库（我的云端 + 服务器加密题库） ---------- */
+function offlineNotice() {
+  return (typeof navigator !== 'undefined' && navigator.onLine === false)
+    ? '<div class="card errbox" role="status"><div class="ok-h">当前处于离线状态</div><div class="ok-b">登录、云端题库与学习档案同步需要联网；本机题库、错题和练习不受影响。联网后此提示会自动消失。</div></div>'
+    : '';
+}
 function viewMeCloud() {
   const dl = S.manage.dl, ck = S.manage.check;
   const dlBox = dl ? `<div class="card ${dl.state === 'error' ? 'errbox' : 'okbox'}">
@@ -3480,6 +3745,7 @@ function viewMeCloud() {
   const cloudBox = `<div class="card pad">
       <div class="sec-h"><b>我的云端题库</b><button class="btn sm ghost" data-act="cloud-refresh" style="flex:none">刷新</button></div>
       <p class="hint" style="margin:0 0 8px">只挂在你自己账号下。开分享会生成 8 位分享码；任何拿到码的人（含未登录）都能下载整套题，关闭后新下载被拒，但已下载的收不回。</p>
+      <div class="hint" id="cloud-preflight" style="margin:0 0 8px">正在估算本机题库大小…</div>
       <div class="stack" style="margin-bottom:8px">
         <button class="btn sm ghost" data-act="cloud-up">把本机题库传到云端</button>
         <button class="btn sm ghost" data-act="cloud-code">用分享码导入</button>
@@ -3504,6 +3770,7 @@ function viewMeCloud() {
   if (!cloud && cloudToken()) setTimeout(function () { void cloudRefresh(); }, 0);
   return `<div class="view">
     ${meHead('云端题库')}
+    ${offlineNotice()}
     ${cloudBox}
     ${serverBox}
   </div>`;
@@ -3517,12 +3784,16 @@ function viewMeData() {
     ${meHead('数据与备份')}
     <div class="card pad">
       <div class="subhead">完整备份</div>
-      <p class="hint" style="margin:0 0 10px">把题库、错题与笔记、学习天数、设置一起存成一个 JSON 文件。换设备时用「从备份恢复」。</p>
+      <p class="hint" style="margin:0 0 10px">把题库、错题与笔记、学习天数、设置一起存成一个 JSON 文件。换设备时用「从备份恢复」。<br>上次备份：${(() => { const t = Number(META.lastBackupAt) || 0; if (!t) return '还没有备份过'; const d = new Date(t); const p = n => String(n).padStart(2, '0'); return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()); })()}</p>
       <div class="stack">
         <button class="btn primary" data-act="backup">备份全部数据（JSON）</button>
         <button class="btn" data-act="restore">从备份恢复</button>
         <input type="file" id="restore-file" accept=".json,application/json" hidden />
       </div>
+    </div>
+    <div class="card pad">
+      <div class="sec-h"><b>本机存储占用</b><span class="hint" id="storage-kpi">读取中…</span></div>
+      <p class="hint" style="margin:0">题库 ${total} 题 · 学习记录 ${R.size} 条。估算由浏览器提供，仅作参考；清理浏览器站点数据会连同题库与记录一起清掉。</p>
     </div>
     ${samples ? `<div class="card pad">
       <div class="sec-h"><b>示例题</b><span class="chip">${samples} 道</span></div>
@@ -3591,6 +3862,54 @@ function qToLine(q) {
   });
 }
 function makeJSONL(items) { return items.map(qToLine).join('\n') + '\n'; }
+/* v2.1.8：CSV 导出（Excel/WPS 可读）。选项拆成 optionA..optionH 列，便于表格里改题后导回。 */
+const CSV_HEAD = ['id','cat','sub','qtype','q','optionA','optionB','optionC','optionD','optionE','optionF','optionG','optionH','answer','a','difficulty','tags','source'];
+function csvCell(v) {
+  const s = String(v == null ? '' : v);
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+function makeCSV(items) {
+  const lines = [CSV_HEAD.join(',')];
+  items.forEach(function(q) {
+    const opts = Array.isArray(q.options) ? q.options : [];
+    const row = [q.id, q.cat, q.sub, q.qtype, q.q];
+    for (let i = 0; i < 8; i++) row.push(i < opts.length ? opts[i] : '');
+    row.push(q.answer, q.a, q.difficulty, (Array.isArray(q.tags) ? q.tags : []).join('|'), q.source);
+    lines.push(row.map(csvCell).join(','));
+  });
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+// v2.2.7：把当前错题列表（尊重搜索筛选与排序）导出为 JSONL，可再导入
+async function exportWrongJSONL() {
+  const list = wrongFiltered();
+  if (!list.length) { toast('当前没有可导出的错题'); return null; }
+  const all = await dbAll('questions');
+  const byId = new Map(all.map(q => [q.id, q]));
+  const items = list.map(r => byId.get(r.id)).filter(Boolean);
+  if (!items.length) { toast('错题对应的题目已不存在'); return null; }
+  const text = makeJSONL(items);
+  const name = 'wrong-qbank-' + new Date().toISOString().slice(0, 10) + '.jsonl';
+  const how = downloadText(name, text);
+  S.wrongExport = { name: name, count: items.length, ts: Date.now(), how: how };
+  toast(how === 'native' ? `正在保存 ${items.length} 道错题 → ${name}` : `已导出 ${items.length} 道错题 → ${name}`);
+  render();
+  return { name: name, text: text, count: items.length };
+}
+async function exportBankCSV(cat) {
+  const all = await dbAll('questions');
+  const items = (cat ? all.filter(q => q.cat === cat) : all)
+    .sort((a, b) => byCatZh(a, b) || String(a.id).localeCompare(String(b.id)));
+  if (!items.length) { toast(cat ? '这个分类还没有题' : '题库是空的，没东西可导出'); return null; }
+  const text = makeCSV(items);
+  const name = cat
+    ? 'qbank-' + String(cat).replace(/[\\/:*?"<>|\s]+/g, '_') + '.csv'
+    : 'my-qbank.csv';
+  const how = downloadText(name, text, 'text/csv');
+  S.manage.export = { name, count: items.length, cat: cat || '', ts: Date.now(), how, kind: 'csv' };
+  toast(how === 'native' ? `正在保存 ${items.length} 题 CSV → ${name}` : `已导出 ${items.length} 题 CSV → ${name}`);
+  render();
+  return { name, text, count: items.length };
+}
 
 /* v2.0（止血）：安卓壳里 <a download> 不会落盘 —— MainActivity 原来既没有
    DownloadListener，也没有下载桥，Android WebView 对 blob: + download 的点击是静默无效的；
@@ -3661,9 +3980,12 @@ async function backupAll() {
   const name = 'shuati-backup-' + new Date().toISOString().slice(0, 10) + '.json';
   // 注意：v1.9 之前这里参数是反的（把 JSON 当文件名、把文件名当内容），导出的文件全是错的
   const how = downloadText(name, JSON.stringify(payload, null, 1));
+  META.lastBackupAt = Date.now();
+  await dbPut('meta', { k: 'lastBackupAt', v: META.lastBackupAt });
   toast(how === 'native'
     ? `正在保存备份（${qs.length} 题 / ${rs.length} 条记录）…`
     : `已备份 ${qs.length} 题 / ${rs.length} 条记录（浏览器「下载」里取）`);
+  if (S.view === 'me' || S.view === 'home') render();
   return how;
 }
 
@@ -4037,6 +4359,49 @@ function render() {
       else { n.textContent = String(Math.round(sec / 360) / 10); u.textContent = '今日学习 · 小时'; }
     });
   }
+  // v2.4.0：首页异步显示今日已学时长（与进度页 KPI 同一数据源）
+  if (S.view === 'home' && document.getElementById('home-study-sec')) {
+    void todaySeconds().then(sec => {
+      const el = document.getElementById('home-study-sec');
+      if (!el) return;
+      let txt;
+      if (sec < 60) txt = sec + ' 秒';
+      else if (sec < 3600) txt = Math.floor(sec / 60) + ' 分钟';
+      else txt = Math.floor(sec / 3600) + ' 小时 ' + Math.floor((sec % 3600) / 60) + ' 分';
+      el.textContent = '今日已学 ' + txt;
+    });
+  }
+  // v2.3.5：云端题库页异步估算本机题库体积（超 8 MB 时给出分类占用明细）
+  if (S.view === 'me' && document.getElementById('cloud-preflight')) {
+    void (async () => {
+      const el = document.getElementById('cloud-preflight');
+      if (!el) return;
+      try {
+        const all = await dbAll('questions');
+        if (!document.getElementById('cloud-preflight')) return;
+        const pf = cloudPreflight(all);
+        const topTxt = pf.top.map(c => esc(c.cat) + ' ' + fmtBytes(c.bytes)).join(' · ');
+        el.innerHTML = '本机题库约 <b>' + fmtBytes(pf.bytes) + '</b>（' + pf.count + ' 题 / ' + pf.cats.length + ' 个分类；单次上限 8 MB）。' +
+          (pf.over
+            ? '<br><span style="color:var(--warn)">已超过 8 MB：整库不能一次上传，请点「把本机题库传到云端」后只勾选要传的分类。分类大小：' + topTxt + '</span>'
+            : '<br>未超过上限；上传时仍可按分类选择范围。' + (pf.top.length ? ' 分类大小：' + topTxt : ''));
+      } catch (e) { if (el.isConnected) el.textContent = '题库大小估算失败'; }
+    })();
+  }
+  // v2.3.3：数据与备份页异步填本机存储占用（浏览器支持时）
+  if (S.view === 'me' && document.getElementById('storage-kpi')) {
+    void (async () => {
+      const el = document.getElementById('storage-kpi');
+      if (!el) return;
+      try {
+        if (!navigator.storage || !navigator.storage.estimate) { el.textContent = '当前环境不支持估算'; return; }
+        const est = await navigator.storage.estimate();
+        const u = Number(est.usage) || 0, q = Number(est.quota) || 0;
+        if (!document.getElementById('storage-kpi')) return;
+        el.textContent = q ? ('已用 ' + fmtBytes(u) + ' / 配额 ' + fmtBytes(q) + '（' + (u / q * 100).toFixed(1) + '%）') : ('已用 ' + fmtBytes(u));
+      } catch (e) { if (el.isConnected) el.textContent = '无法读取估算'; }
+    })();
+  }
   const navOn = (S.view === 'me') ? 'me' : (S.view === 'stats') ? 'stats' : (S.view === 'wrong') ? 'wrong' : 'home';
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.v === navOn));
   document.title = ({ home: '练习', quiz: '练习 · 作答', wrong: '错题', stats: '进度', edit: '新建题目', me: '我的', exam: '模拟考试', examhist: '模考回看', activate: '开始刷题' })[S.view] + ' · 无广告刷题';
@@ -4120,6 +4485,25 @@ async function onClick(e) {
   }
   if (act === 'import') { IMPORT_OVERWRITE = false; $('#file').click(); return; }
   if (act === 'merge') { IMPORT_OVERWRITE = true; $('#file').click(); return; }
+  if (act === 'import-paste') {
+    const ta = $('#paste-text'); const text = ta ? String(ta.value || '').trim() : '';
+    if (!text) { toast('先把题目文本粘贴到输入框'); if (ta) ta.focus(); return; }
+    const { items, errs } = parseBank(text);
+    if (!items.length) { toast('没解析出题目' + (errs.length ? '：' + errs[0] : '') + '（需要一行一个 JSON 或 JSON 数组）'); return; }
+    showProgress('正在导入 ' + items.length + ' 题…');
+    let r; try { r = await importItems(items, false, updateProgress); } finally { hideProgress(); }
+    const { added, updated, skipped } = r;
+    toast(`导入成功：新增 ${added} 题${skipped ? `，跳过重复 ${skipped} 题` : ''}${errs.length ? `（${errs.length} 行有问题已跳过）` : ''}`);
+    S.manage.page = 1; S.manage.export = null; render();
+    if (cloudToken()) {
+      const up = await askConfirm('这 ' + items.length + ' 题已经存到本机了。\n要不要同时上传到作者的云端服务器？');
+      if (up) {
+        const wantShare = await askConfirm('上传后要不要生成分享码并开启分享？\n任何拿到码的人（含未登录）都能下载整套题；关闭后新下载被拒，但已下载的收不回。');
+        await cloudUpload(text, '粘贴导入题库', wantShare);
+      }
+    }
+    return;
+  }
   if (act === 'again') { void start(S.lastCat); return; }
 
   /* ---- 新建 / 编辑题目 ---- */
@@ -4154,10 +4538,84 @@ async function onClick(e) {
   if (act === 'cancel') { S.edit.draft = null; go('me/bank'); return; }
 
   /* ---- 题库管理 ---- */
-  if (act === 'mcat') { S.manage.cat = el.dataset.cat || ''; S.manage.page = 1; S.manage.export = null; render(); return; }
-  if (act === 'm-diff') { S.manage.diff = el.dataset.v || ''; S.manage.page = 1; render(); return; }
-  if (act === 'm-qtype') { S.manage.qtype = el.dataset.v || ''; S.manage.page = 1; render(); return; }
-  if (act === 'm-reset') { S.manage.kw = ''; S.manage.diff = ''; S.manage.qtype = ''; S.manage.cat = ''; S.manage.page = 1; render(); return; }
+  if (act === 'mcat') { S.manage.cat = el.dataset.cat || ''; S.manage.page = 1; S.manage.sel = []; S.manage.export = null; render(); return; }
+  if (act === 'm-diff') { S.manage.diff = el.dataset.v || ''; S.manage.page = 1; S.manage.sel = []; render(); return; }
+  if (act === 'm-qtype') { S.manage.qtype = el.dataset.v || ''; S.manage.page = 1; S.manage.sel = []; render(); return; }
+  if (act === 'm-src') { S.manage.src = el.dataset.v || ''; S.manage.page = 1; S.manage.sel = []; render(); return; }
+  if (act === 'm-reset') { S.manage.kw = ''; S.manage.diff = ''; S.manage.qtype = ''; S.manage.cat = ''; S.manage.src = ''; S.manage.page = 1; S.manage.sel = []; render(); return; }
+  if (act === 'm-batch-toggle') { S.manage.batch = !S.manage.batch; S.manage.sel = []; render(); return; }
+  if (act === 'm-batch-clear') { S.manage.sel = []; render(); return; }
+  if (act === 'm-sel') {
+    if (!S.manage.batch) return;
+    const id = el.dataset.id; const s = new Set(S.manage.sel || []);
+    if (s.has(id)) s.delete(id); else s.add(id);
+    S.manage.sel = [...s]; render(); return;
+  }
+  if (act === 'm-batch-all') {
+    const cur = managePage(); const s = new Set(S.manage.sel || []);
+    const all = cur.ids.length > 0 && cur.ids.every(id => s.has(id));
+    cur.ids.forEach(id => { if (all) s.delete(id); else s.add(id); });
+    S.manage.sel = [...s]; render(); return;
+  }
+  if (act === 'm-batch-all-filtered') {
+    const cur = managePage(); const s = new Set(S.manage.sel || []);
+    const all = cur.arr.length > 0 && cur.arr.every(x => s.has(x.id));
+    cur.arr.forEach(x => { if (all) s.delete(x.id); else s.add(x.id); });
+    S.manage.sel = [...s]; render(); return;
+  }
+  if (act === 'm-batch-move') {
+    const ids = (S.manage.sel || []).filter(id => QIDX.some(x => x.id === id));
+    if (!ids.length) { toast('先勾选要移动的题'); return; }
+    const input = await askText(`把所选的 ${ids.length} 道题移到哪个分类？`, '输入分类名（可新建或填已有分类）', '');
+    if (input === null) return;
+    const cat = String(input).trim().slice(0, 30);
+    if (!cat) { toast('分类名不能为空'); return; }
+    showProgress('正在批量改分类…');
+    let moved = 0;
+    try {
+      for (const id of ids) {
+        const q = await dbGet('questions', id);
+        if (!q) continue;
+        q.cat = cat;
+        await upsertQuestion(q);
+        moved++;
+      }
+    } finally { hideProgress(); }
+    S.manage.sel = []; S.manage.batch = false; S.manage.page = 1; S.manage.cat = cat;
+    toast(`已将 ${moved} 题移到「${cat}」`); render(); return;
+  }
+  if (act === 'm-batch-tag') {
+    const ids = (S.manage.sel || []).filter(id => QIDX.some(x => x.id === id));
+    if (!ids.length) { toast('先勾选要加标签的题'); return; }
+    const input = await askText(`给所选的 ${ids.length} 道题加标签（逗号分隔，已有标签保留）`, '例如：易错, 重点', '');
+    if (input === null) return;
+    const add = splitTags(input);
+    if (!add.length) { toast('请至少输入一个标签'); return; }
+    showProgress('正在批量加标签…');
+    let n = 0;
+    try {
+      for (const id of ids) {
+        const q = await dbGet('questions', id);
+        if (!q) continue;
+        const cur = Array.isArray(q.tags) ? q.tags : [];
+        q.tags = [...new Set(cur.concat(add))].slice(0, 12);
+        await upsertQuestion(q);
+        n++;
+      }
+    } finally { hideProgress(); }
+    S.manage.sel = [];
+    toast(`已为 ${n} 题加上标签`); render(); return;
+  }
+  if (act === 'm-batch-del') {
+    const ids = (S.manage.sel || []).filter(id => QIDX.some(x => x.id === id));
+    if (!ids.length) { toast('先勾选要删除的题'); return; }
+    if (!await askConfirm(`批量删除所选的 ${ids.length} 道题？\n题目和它们对应的答题记录都会被删除，不能恢复。`)) return;
+    showProgress('正在批量删除…');
+    try { for (const id of ids) await deleteQuestion(id); }
+    finally { hideProgress(); }
+    S.manage.sel = []; S.manage.batch = false; S.manage.page = 1;
+    toast(`已删除 ${ids.length} 题`); render(); return;
+  }
   if (act === 'pg') { S.manage.page += Number(el.dataset.n) || 0; S.manage.export = null; render(); return; }
   if (act === 'pg-go') { var jpEl = document.getElementById('pg-jump'); var pagesN = Number(el.dataset.pages) || 1; var pn = Math.max(1, Math.min(pagesN, parseInt(jpEl ? jpEl.value : '1', 10) || 1)); S.manage.page = pn; S.manage.export = null; render(); return; }
   if (act === 'edit') { void openEdit(el.dataset.id); return; }
@@ -4178,6 +4636,12 @@ async function onClick(e) {
   if (act === 'export-cat') {
     if (!S.manage.cat) { toast('先在上面选一个分类，再导出'); return; }
     void exportBank(S.manage.cat);
+    return;
+  }
+  if (act === 'export-csv-all') { void exportBankCSV(''); return; }
+  if (act === 'export-csv-cat') {
+    if (!S.manage.cat) { toast('先在上面选一个分类，再导出'); return; }
+    void exportBankCSV(S.manage.cat);
     return;
   }
   if (act === 'server-dl') { S.manage.dlSrc = el.dataset.src || 'full'; void downloadServerBank(); return; }
@@ -4575,14 +5039,50 @@ async function onClick(e) {
     S.examHistOpen = he; go('examhist'); return;
   }
   if (act === 'exam-hist-back') { S.examHistOpen = null; go('stats'); return; }
+  if (act === 'exam-hist-clear') {
+    const hs = Array.isArray(META.examHistory) ? META.examHistory : [];
+    if (!hs.length) { toast('还没有模考记录'); return; }
+    if (!await askConfirm(`清空全部 ${hs.length} 次模考记录？\n删除后不能恢复（不影响题库、错题本与作答记录）。`)) return;
+    META.examHistory = [];
+    await dbPut('meta', { k: 'examHistory', v: [] });
+    S.examHistOpen = null;
+    toast('已清空模考记录'); render(); return;
+  }
+  if (act === 'exam-hist-del') {
+    const id = el.dataset.id || (S.examHistOpen && S.examHistOpen.id);
+    const hs = Array.isArray(META.examHistory) ? META.examHistory : [];
+    const h = hs.find(x => x.id === id);
+    if (!h) { toast('这条模考记录已经不存在了'); return; }
+    if (!await askConfirm(`删除这次模考记录？\n${Number(h.right) || 0} 对 / ${Number(h.total) || 0} 题；删除后不能恢复（不影响题库、错题本与作答记录）。`)) return;
+    META.examHistory = hs.filter(x => x.id !== id);
+    await dbPut('meta', { k: 'examHistory', v: META.examHistory });
+    if (S.examHistOpen && S.examHistOpen.id === id) S.examHistOpen = null;
+    toast('已删除这次模考记录');
+    go('stats'); return;
+  }
   if (act === 'w-sort') {
     void setWrongSort(el.dataset.v).then(() => { render(); });
     return;
   }
   if (act === 'rev-run') { var ids = dueReview().map(function(r){return r.id;}); void start(null, ids, { to: 'home', label: '到期复习' }); return; }
   if (act === 'wrong-run') {
-    const ids = [...R.values()].filter(r => r.inWrong).map(r => r.id);
+    const ids = wrongFiltered().map(r => r.id);
+    if (!ids.length) { toast('当前筛选下没有错题'); return; }
     void start(null, ids, { to: 'wrong', label: '错题重刷' });
+    return;
+  }
+  if (act === 'wrong-all-run') {
+    const ids = wrongList().map(r => r.id);
+    if (!ids.length) { toast('错题本是空的'); return; }
+    void start(null, ids, { to: 'wrong', label: '错题重刷' });
+    return;
+  }
+  if (act === 'w-kw-clear') { S.wrongKw = ''; render(); return; }
+  if (act === 'export-wrong') { void exportWrongJSONL(); return; }
+  if (act === 'wrong-due-run') {
+    const ids = dueReview().filter(r => r.inWrong).map(r => r.id);
+    if (!ids.length) { toast('今天没有到期的错题'); return; }
+    void start(null, ids, { to: 'wrong', label: '到期错题' });
     return;
   }
   if (act === 'rm') {
@@ -4620,9 +5120,20 @@ function onInput(e) {
     saveNoteSoon(e.target.dataset.noteId, e.target.value);
     return;
   }
+  if (S.view === 'wrong' && e.target.id === 'w-kw') {
+    S.wrongKw = e.target.value;
+    clearTimeout(S._wkwTimer);
+    S._wkwTimer = setTimeout(() => {
+      render();
+      const el = $('#w-kw');
+      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+    }, 200);
+    return;
+  }
   if (S.view === 'me' && S.mePage === 'bank' && e.target.id === 'm-kw') {
     S.manage.kw = e.target.value;
     S.manage.page = 1;
+    S.manage.sel = [];
     clearTimeout(S._kwTimer);
     S._kwTimer = setTimeout(() => {
       render();
@@ -4671,7 +5182,7 @@ async function onFilePicked(e) {
   for (const f of files) await importFile(f);
 }
 async function onDrop(e) {
-  const files = [...(e.dataTransfer?.files || [])].filter(f => /\.(jsonl|json|txt)$/i.test(f.name));
+  const files = [...(e.dataTransfer?.files || [])].filter(f => /\.(jsonl|json|txt|csv)$/i.test(f.name));
   if (!files.length) return;
   e.preventDefault();
   for (const f of files) await importFile(f);
@@ -4679,12 +5190,15 @@ async function onDrop(e) {
 async function importFile(f) {
   let text = '';
   try { text = await f.text(); } catch (_) { toast('读不到这个文件'); return; }
-  const { items, errs } = parseBank(text);
-  if (!items.length) { toast('没解析出题目' + (errs.length ? '：' + errs[0] : '') + '（需要一行一个 JSON）'); return; }
+  const isCsv = /\.csv$/i.test(f.name || '') || /csv/i.test(f.type || '');
+  const { items, errs } = isCsv ? parseCSVBank(text) : parseBank(text);
+  if (!items.length) { toast('没解析出题目' + (errs.length ? '：' + errs[0] : '') + '（需要 CSV 表头 q 列，或一行一个 JSON）'); return; }
   const { added, updated, skipped } = await (async () => { showProgress('正在导入 ' + items.length + ' 题…'); try { return await importItems(items, IMPORT_OVERWRITE, updateProgress); } finally { hideProgress(); } })();
   toast(`导入成功：新增 ${added} 题${updated ? `，覆盖 ${updated} 题` : ''}${skipped ? `，跳过重复 ${skipped} 题` : ''}${errs.length ? `（${errs.length} 行有问题已跳过）` : ''}`);
   S.manage.page = 1; S.manage.export = null;
   if (S.view === 'home' || S.view === 'stats' || S.view === 'me') render();
+  // CSV 目前只导本机：云端题库上传入口收 JSONL
+  if (isCsv) { if (cloudToken()) toast('CSV 题目已存到本机；云端题库只接收 JSONL，需要上云请先导出 JSONL'); return; }
   // 2026-12-14：导入后让用户自己决定「只留本机」还是「同时传云端」
   if (cloudToken()) {
     var up = await askConfirm('这 ' + items.length + ' 题已经存到本机了。\n要不要同时上传到作者的云端服务器？（换手机不丢，上传后仍可只给自己或再决定是否分享）');
@@ -4920,6 +5434,21 @@ function askUploadSelection() {
   });
 }
 
+// v2.3.5：上传前体积预检（与 cloudUpload 相同按 JSONL 字符串长度对照 8 MB 上限），并列出各分类占用
+function cloudPreflight(items, limit) {
+  limit = limit || 8 * 1024 * 1024;
+  let total = 0;
+  const m = new Map();
+  (items || []).forEach(function(q) {
+    const len = qToLine(q).length + 1;
+    total += len;
+    const c = q.cat || '未分类';
+    const o = m.get(c) || { cat: c, n: 0, bytes: 0 };
+    o.n++; o.bytes += len; m.set(c, o);
+  });
+  const cats = [...m.values()].sort((a, b) => b.bytes - a.bytes || String(a.cat).localeCompare(String(b.cat), 'zh-Hans-CN'));
+  return { bytes: total, limit: limit, over: total > limit, count: (items || []).length, cats: cats, top: cats.slice(0, 5) };
+}
 async function cloudUploadCurrent() {
   if (!cloudToken()) {
     toast(accountExpired() ? '登录已过期，请先重新登录' : '要先登录账号才能上传');
@@ -5128,6 +5657,8 @@ async function syncPushFlow() {
     }
     if (!ret || !ret.ok) throw new Error((ret && ret.err) || '上传失败');
     await archiveApply(merged);
+    META.archiveSyncedAt = Date.now();
+    await dbPut('meta', { k: 'archiveSyncedAt', v: META.archiveSyncedAt });
     S.manage.sync = {
       state: 'done',
       msg: '已同步到云端（第 ' + ret.rev + ' 版，' + Math.round((ret.bytes || 0) / 1024) + ' KB）· ' + archiveSummaryText(archiveCounts(merged)),
@@ -5178,6 +5709,33 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 }
 
+// v2.3.6：未捕获异常兜底条，避免出错后页面看似卡死无处可点
+function showErrorBanner(msg) {
+  let el = document.getElementById('err-banner');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'err-banner'; el.className = 'err-banner'; el.setAttribute('role', 'alert');
+    el.innerHTML = '<div class="eb-txt">页面遇到一点问题：<span></span></div>' +
+      '<div class="eb-btns"><button class="btn sm" id="eb-reload">重新载入</button><button class="btn sm ghost" id="eb-close">忽略</button></div>';
+    document.body.appendChild(el);
+    el.querySelector('#eb-reload').addEventListener('click', function() { location.reload(); });
+    el.querySelector('#eb-close').addEventListener('click', function() { el.remove(); });
+  }
+  const span = el.querySelector('.eb-txt span');
+  if (span) span.textContent = String(msg || '未知错误').slice(0, 180);
+}
+window.addEventListener('error', function(e) {
+  if (!e || !e.message || /ResizeObserver/.test(e.message)) return;
+  showErrorBanner(e.message);
+});
+window.addEventListener('unhandledrejection', function(e) {
+  const r = e && e.reason, msg = r && r.message ? r.message : String(r || '');
+  if (/ResizeObserver/.test(msg)) return;
+  showErrorBanner(msg);
+});
+// v2.3.7：联网状态变化时，若在「我的」里则重绘离线提示
+window.addEventListener('online', function() { if (S.view === 'me') render(); });
+window.addEventListener('offline', function() { if (S.view === 'me') render(); });
 boot();
 
 /* ---------- R16：新手浮层引导 + 题型一级入口 ----------

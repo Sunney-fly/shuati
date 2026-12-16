@@ -8,8 +8,8 @@ android {
         applicationId "com.nanmount.shuati"
         minSdk 24
         targetSdk 34
-        versionCode 15
-        versionName "2.1.3"
+        versionCode 43
+        versionName "2.4.1"
     }
 
     compileOptions {

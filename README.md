@@ -2,7 +2,7 @@
 
 把「刷题」这件事做到没有多余的东西：**导入你自己的题库**，离线刷、看错题、看进度。没有广告，没有签到，不收集个人信息。
 
-- 下载（安卓）：<https://nanmount-r-ain.cn/quiz/app/shuati-2.1.3.apk>（官网 <https://nanmount-r-ain.cn/quiz/>）
+- 下载（安卓）：<https://nanmount-r-ain.cn/quiz/app/shuati-2.4.1.apk>（官网 <https://nanmount-r-ain.cn/quiz/>）
 - 提需求 / 报问题：<https://nanmount-r-ain.cn/quiz/feedback.html> 或 [GitHub Issues](https://github.com/Sunney-fly/shuati/issues/new/choose)
 - 许可证：[MIT](LICENSE)
 
@@ -42,7 +42,7 @@
 
 ## 快速开始（用编译好的 APK）
 
-1. 手机（Android 7.0+）打开 <https://nanmount-r-ain.cn/quiz/app/shuati-2.1.3.apk> 下载安装（首次需允许「安装未知应用」）。
+1. 手机（Android 7.0+）打开 <https://nanmount-r-ain.cn/quiz/app/shuati-2.4.1.apk> 下载安装（首次需允许「安装未知应用」）。
 2. 打开 App：
    - 「先试 10 道（不用激活）」——直接用内置示例题体验；
    - 或注册一个免费账号登录（只用一个用户名 + 密码，用于云端题库与解锁加密题库）；
