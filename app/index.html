@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>刷题 · 无广告刷题本</title>
-<meta name="description" content="本地离线刷题：分类练习、错题本、进度统计。无广告、无登录。">
+<meta name="description" content="账号登录后离线刷题：分类练习、错题本、进度统计、学习档案同步。无广告。">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f5f3">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0f1113">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -1078,8 +1078,17 @@ function bankPassword() {
   return (v === 'undefined' || v === 'null') ? '' : v;
 }
 function hasBankPassword() { return !!bankPassword(); }
-// v1.8（M-01）：加密题库只对白名单账号 / 一次性激活码持有者开放
-var BANK_LOCKED_MSG = '加密题库需要激活码解锁——向作者要一个激活码，在账户卡处输入';
+// v2.4.3：公开加密题库随登录自动解锁；下列提示仅用于登录态/网络异常，不再引导输入激活码
+var BANK_LOCKED_MSG = '公开加密题库凭证还没同步，请检查网络后重新登录';
+async function ensureBankPassword() {
+  var pw = bankPassword();
+  if (pw) return pw;
+  if (!accountToken()) { toast('请先登录账号'); return ''; }
+  await refreshAccountPw();
+  pw = bankPassword();
+  if (!pw) toast(BANK_LOCKED_MSG);
+  return pw || '';
+}
 async function verifyActivation(key) {
   var res = await fetch('https://nanmount-r-ain.cn/quiz/verify', {
     method: 'POST',
@@ -1192,25 +1201,31 @@ async function accountLogin(user, pass) {
 async function refreshAccountPw() {
   try {
     var tok = accountToken();
-    if (!tok) return;
+    if (!tok) return null;
     var res = await fetch('https://nanmount-r-ain.cn/quiz/me', {
       headers: { 'X-Quiz-Token': tok }, cache: 'no-store'
     });
-    if (!res.ok) return;
+    if (!res.ok) return null;
     var r = await res.json();
     if (!r || !r.ok) {
       // v1.9（M-13）：服务器判定会话无效 → 清掉 token，保留用户名用于显示「登录已过期，重新登录」
       accountSetToken('');
       S.manage.cloud = null;
-      if (S.view === 'me') render();
-      return;
+      // v2.4.2：强制登录——任何页面检测到会话失效都回到登录门
+      if (S.view !== 'activate') {
+        S.view = 'activate'; S.mePage = '';
+        try { history.replaceState(null, '', '#/home'); } catch (e) {}
+        render();
+      }
+      return null;
     }
     if (r.user) { try { localStorage.setItem('shuati_user', r.user); } catch (e) {} }
     if (r.pw) {
       localStorage.setItem('shuati_bank_pw', r.pw);
       if (S.view === 'me') render();
     }
-  } catch (e) {}
+    return r;
+  } catch (e) { return null; }
 }
 // 触觉/音效反馈（2026-12-07）
 // 连对庆祝（2026-12-07）
@@ -1275,13 +1290,15 @@ async function decryptBank(encBuf, password) {
   return new TextDecoder().decode(plain);
 }
 async function downloadEncBank() {
-  var pw = bankPassword();
-  if (!pw) { toast(BANK_LOCKED_MSG); return; }
+  var tok = accountToken();
+  if (!tok) { toast('请先登录账号'); return; }
+  var pw = await ensureBankPassword();
+  if (!pw) return;
   if (S.manage.dl && S.manage.dl.state === 'loading') { toast('正在下载'); return; }
   S.manage.dl = { state: 'loading', msg: '下载加密题库中...' };
   render();
   try {
-    var res = await fetch('https://nanmount-r-ain.cn/quiz/qbank.tech.enc', { cache: 'no-store' });
+    var res = await fetch('https://nanmount-r-ain.cn/quiz/qbank.tech.enc', { cache: 'no-store', headers: { 'X-Quiz-Token': tok } });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     var buf = await res.arrayBuffer();
     S.manage.dl.msg = '解密中（约 5-10 秒）...';
@@ -1299,7 +1316,7 @@ async function downloadEncBank() {
     toast('加密题库导入完成：+' + r.added);
   } catch (e) {
     var em = (e && e.message ? e.message : String(e));
-    if (e && e.name === 'OperationError') em = '解密失败：本机密钥可能已失效，请重新登录或输入新的激活码';
+    if (e && e.name === 'OperationError') em = '解密失败：题库密钥可能已更新，请重新登录后重试';
     S.manage.dl = { state: 'error', msg: '失败：' + em };
     render();
   }
@@ -1307,13 +1324,15 @@ async function downloadEncBank() {
 // 加密全量 / 分类下载（2026-12-08）
 var ENC_BASE = 'https://nanmount-r-ain.cn/quiz/enc/';
 async function downloadEncFile(file, label, replaceCat) {
-  var pw = bankPassword();
-  if (!pw) { toast(BANK_LOCKED_MSG); return; }
+  var tok = accountToken();
+  if (!tok) { toast('请先登录账号'); return; }
+  var pw = await ensureBankPassword();
+  if (!pw) return;
   if (S.manage.dl && S.manage.dl.state === 'loading') { toast('正在下载，稍等'); return; }
   S.manage.dl = { state: 'loading', msg: '下载 ' + label + ' ...' };
   render();
   try {
-    var res = await fetch(ENC_BASE + file, { cache: 'no-store' });
+    var res = await fetch(ENC_BASE + file, { cache: 'no-store', headers: { 'X-Quiz-Token': tok } });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     var buf = await res.arrayBuffer();
     S.manage.dl.msg = '解密中...';
@@ -1342,7 +1361,7 @@ async function downloadEncFile(file, label, replaceCat) {
     S.manage.page = 1; render();
   } catch (e) {
     var em2 = (e && e.message ? e.message : String(e));
-    if (e && e.name === 'OperationError') em2 = '解密失败：本机密钥可能已失效，请重新登录或输入新的激活码';
+    if (e && e.name === 'OperationError') em2 = '解密失败：题库密钥可能已更新，请重新登录后重试';
     S.manage.dl = { state: 'error', msg: label + ' 失败：' + em2 };
     render();
   }
@@ -1352,12 +1371,14 @@ function downloadEncFull() { return downloadEncFile('qbank.full.enc', '全量题
 /* 单个分类从服务器更新（整体替换）。分类名要和服务器 manifest 里的一致。 */
 async function updateCategoryFromServer(cat) {
   if (!cat) return;
-  if (!bankPassword()) { toast(BANK_LOCKED_MSG); return; }
+  if (!await ensureBankPassword()) return;
+  var tok = accountToken();
+  if (!tok) { toast('请先登录账号'); return; }
   var localN = QIDX.filter(function(x) { return x.cat === cat; }).length;
   if (!await askConfirm('更新分类「' + cat + '」？\n会用服务器同名分类整体替换本地该分类，并删掉本地多出的题和记录（本地当前 ' + localN + ' 题）。\n此操作不可撤销，确定继续吗？')) return;
   var m;
   try {
-    var r = await fetch(ENC_BASE + 'manifest.json', { cache: 'no-store' });
+    var r = await fetch(ENC_BASE + 'manifest.json', { cache: 'no-store', headers: { 'X-Quiz-Token': tok } });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     m = await r.json();
   } catch (e) {
@@ -1371,9 +1392,11 @@ async function updateCategoryFromServer(cat) {
   void downloadEncFile(hit.file.replace('.jsonl', '.enc'), hit.cat, hit.cat);
 }
 async function showEncCatPicker() {
+  var tok = accountToken();
+  if (!tok) { toast('请先登录账号'); return; }
   var m;
   try {
-    var r = await fetch(ENC_BASE + 'manifest.json', { cache: 'no-store' });
+    var r = await fetch(ENC_BASE + 'manifest.json', { cache: 'no-store', headers: { 'X-Quiz-Token': tok } });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     m = await r.json();
   } catch (e) { toast('拿不到分类清单：' + (e && e.message ? e.message : e)); return; }
@@ -1438,7 +1461,7 @@ function checkAchievements() {
 }
 
   /* ==================== App 内自动更新（2026-12-09） ==================== */
-var APP_VERSION = '2.4.1';   // 每次发版改这里
+var APP_VERSION = '2.4.3';   // 每次发版改这里
   var UPDATE_URL = 'https://nanmount-r-ain.cn/quiz/app/version.json';
   var REPO_URL = 'https://github.com/Sunney-fly/shuati';          // 开源源码 / 更新日志
   var FEEDBACK_URL = 'https://nanmount-r-ain.cn/quiz/feedback.html?v=' + encodeURIComponent(APP_VERSION);  // 意见与需求
@@ -1573,8 +1596,11 @@ async function boot() {
   });
   bindGlobalListeners();
   void refreshAccountPw();
-  if (!isActivated() && !isLocalMode()) {
+  // v2.4.2：强制账号登录；v2.0 的本地模式/仅激活码门禁不再放行
+  if (!accountToken()) {
     S.view = 'activate';
+    S.mePage = '';
+    try { if (location.hash && location.hash !== '#/' && location.hash !== '#/home') history.replaceState(null, '', '#/home'); } catch (e) {}
     render();
     return;
   }
@@ -2447,7 +2473,7 @@ function viewHome() {
     </details>` : ''}
     ${cats.length ? `<details class="fold" data-native><summary>按分类刷题 · ${cats.length} 个分类</summary>${catRows}</details>` : ''}` : '';
   return `<div class="view">
-    <div class="page-h has-new"><h1>练习</h1><span class="ph-r"><span class="sub">无广告 · 离线可用</span><a class="btn btn-new" href="#/edit" aria-label="新建题目"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建</a></span></div>
+    <div class="page-h has-new"><h1>练习</h1><span class="ph-r"><span class="sub">登录后 · 离线可用</span><a class="btn btn-new" href="#/edit" aria-label="新建题目"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建</a></span></div>
     <div class="stats-strip" aria-label="学习概览">
       <div><b>${done}<i>/${goal}</i></b><span>今日目标</span></div>
       <div><b>${streakDays()}<i>天</i></b><span>连续天数</span></div>
@@ -3156,46 +3182,27 @@ D. 选项四
 7. 判断题的选项不用写，只写「答案：对」或「答案：错」`;
 
 function viewActivate() {
-  const local = isLocalMode();
-  const hasOwn = ownQCount() > 0;
-  const title = hasOwn ? '继续刷题' : '导入我的题库';
-  const lead = hasOwn
-    ? '你导入的题库就在这台设备上，离线可用，学习记录也只存在本机。'
-    : '把你自己的题库放进来：老师的 Word、一行一个 JSON 的题库文件都能直接导入，离线可用。';
-  return '<div class="view gate">' +
-    '<div class="gate-head">' +
-      '<div class="gate-mark" aria-hidden="true"><span></span><span></span><span></span></div>' +
-      '<h1 class="gate-title">刷题</h1>' +
-      '<p class="gate-sub">' + lead + '</p>' +
-    '</div>' +
-    '<button class="btn primary btn-hero" data-act="local-mode">' + title + '</button>' +
-    (hasOwn ? '' : '<button class="btn ghost gate-demo" data-act="try-demo">先做 10 道示例题</button>') +
-    '<details class="fold gate-more" data-native>' +
-      '<summary>账号登录 / 激活码</summary>' +
-      '<div class="stack">' +
-        '<div class="card pad">' +
-          '<div class="subhead">账号登录</div>' +
-          '<input class="inp" id="acct-user" placeholder="账号（2-32 个字符）" autocomplete="username" value="' + esc(accountUser()) + '" style="margin-bottom:8px" />' +
-          '<input class="inp" id="acct-pass" type="password" placeholder="密码（至少 6 位）" autocomplete="current-password" />' +
-          '<div class="btn-row" style="margin-top:12px">' +
-            '<button class="btn" data-act="acct-login" style="flex:2">登录</button>' +
-            '<button class="btn ghost" data-act="acct-register" style="flex:1">注册</button>' +
-          '</div>' +
-          '<div id="acct-msg" class="hint" style="margin-top:10px;text-align:center;min-height:20px"></div>' +
-          '<p class="hint" style="margin:0">登录后可在「我的 → 学习档案」同步错题、笔记、目标与天数；加密题库需要激活码。</p>' +
-        '</div>' +
-        '<div class="card pad">' +
-          '<div class="subhead">解锁加密题库</div>' +
-          '<p class="hint" style="margin:0 0 8px">输入激活码（一次性，120 秒内有效）。不用加密题库可以跳过。</p>' +
-          '<input class="inp" id="act-key" placeholder="XXXXXXXX-XXXXXXXX" autocomplete="off" style="text-align:center;letter-spacing:2px;font-family:ui-monospace,Consolas,monospace;text-transform:uppercase" />' +
-          '<button class="btn" data-act="do-activate" style="margin-top:12px;width:100%">激活</button>' +
-          '<div id="act-msg" class="hint" style="margin-top:10px;text-align:center;min-height:20px"></div>' +
-        '</div>' +
-        '<button class="btn ghost" data-act="admin-mode">我是管理员</button>' +
-      '</div>' +
-    '</details>' +
-    '<p class="gate-foot">' + (local ? '已在本地模式。' : '不登录也能用。') + '登录只用于同步与云端题库，学习记录默认只保存在这台设备。</p>' +
-    '</div>';
+  const expired = !accountToken() && !!accountUser();
+  return `<div class="view gate" id="login-gate">
+    <div class="gate-head">
+      <div class="gate-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+      <h1 class="gate-title">登录刷题</h1>
+      <p class="gate-sub">登录账号后才能进入题库、刷题与学习设置。登录后可跨设备同步错题、笔记、每日目标与学习天数。</p>
+    </div>
+    ${expired ? `<div class="card errbox" role="status"><div class="ok-h">登录已过期</div><div class="ok-b">请重新输入密码登录；本机题库与答题记录不会丢。</div></div>` : ''}
+    <div class="card pad">
+      <div class="subhead">账号登录</div>
+      <input class="inp" id="acct-user" placeholder="账号（2-32 个字符）" autocomplete="username" value="${esc(accountUser())}" style="margin-bottom:8px" />
+      <input class="inp" id="acct-pass" type="password" placeholder="密码（至少 6 位）" autocomplete="current-password" style="margin-bottom:8px" />
+      <div class="btn-row" style="margin-top:4px">
+        <button class="btn primary" data-act="acct-login" style="flex:2">登录</button>
+        <button class="btn ghost" data-act="acct-register" style="flex:1">注册</button>
+      </div>
+      <div id="acct-msg" class="hint" style="margin-top:10px;text-align:center;min-height:20px"></div>
+      <p class="hint" style="margin:0">第一次使用？输入想要的账号和密码（至少 6 位），点「注册」；已有账号直接点「登录」。登录后可直接下载公开加密题库，并用自己的云端题库与学习档案同步。</p>
+    </div>
+    <p class="gate-foot">本应用需登录账号后使用；未登录不能进入刷题、题库与设置。</p>
+  </div>`;
 }
 
 function viewEdit() {
@@ -3483,14 +3490,14 @@ function viewMeHome() {
     <div class="page-h"><h1>我的</h1><span class="sub">题库与设置都在这里</span></div>
     <div class="me-group">
       <div class="me-group-t">账号</div>
-      ${row('01', '#/me/account', '账号与解锁', esc(acctVal))}
+      ${row('01', '#/me/account', '账号与同步', esc(acctVal))}
       ${row('02', '#/me/sync', '学习档案', _tok ? '同步到账号' : '登录后可用')}
     </div>
     <div class="me-group">
       <div class="me-group-t">题库</div>
       ${row('03', '#/me/bank', '题库管理', total ? '共 ' + total + ' 题' + (samples ? ' · 示例 ' + samples : '') : '空')}
       ${row('04', '#/me/import', '导入导出', 'Word · JSONL')}
-      ${row('05', '#/me/cloud', '云端题库', '我的云端 · 加密题库')}
+      ${row('05', '#/me/cloud', '云端题库', '我的云端 · 公开题库')}
     </div>
     <div class="me-group">
       <div class="me-group-t">数据与设置</div>
@@ -3501,55 +3508,34 @@ function viewMeHome() {
   </div>`;
 }
 
-/* ---------- 我的 → 账号与解锁 ---------- */
+/* ---------- 我的 → 账号与同步 ---------- */
 function viewMeAccount() {
-  var _actKey = localStorage.getItem('shuati_act_key') || '';
   var _devId = deviceId();
-  var _isAct = isActivated();
-  var _hasPw = hasBankPassword();
   var _tok = accountToken();
   var _storedUser = accountUser();
   var _expired = !_tok && !!_storedUser;
   var _acct = _tok ? (_storedUser || '账号') : '';
-  var _keys = [];
-  try { _keys = JSON.parse(localStorage.getItem('shuati_key_log') || '[]'); } catch (e) { _keys = []; }
-  var _status = _expired ? '登录已过期' : (_hasPw ? '加密题库已解锁' : (_acct ? '已登录·未解锁' : (_isAct ? '未解锁加密题库' : '未激活')));
+  var _status = _expired ? '登录已过期' : '已登录';
   var _acctHint = _expired
     ? '<span style="color:var(--bad);font-weight:600">登录已过期，云端题库与学习档案暂不可用</span><br>请点下方「重新登录」重新验证账号；本机题库与答题记录不会丢。'
-    : (_acct
-      ? '账号：<b style="color:var(--accent-ink)">' + esc(_acct) + '</b><br>' + (_hasPw ? '已登录，加密题库已解锁' : '已登录；加密题库未解锁——下载加密题库需要激活码')
-      : (_isAct
-        ? (_hasPw ? '已激活，加密题库已解锁' : '当前激活码：<b style="font-family:ui-monospace,monospace">' + esc(_actKey || '（未记录）') + '</b>（加密题库未解锁）')
-        : '还没激活'));
+    : '账号：<b style="color:var(--accent-ink)">' + esc(_acct) + '</b><br>登录后可直接下载公开加密题库，并同步自己的学习档案与云端题库。';
   var accountBox = `<div class="card pad">
-    <div class="sec-h"><b>账户</b><span class="chip ${((_hasPw && !_expired) || _acct) ? 'on' : ''}${_expired ? ' bad' : ''}">${_status}</span></div>
+    <div class="sec-h"><b>账户</b><span class="chip ${_expired ? 'bad' : 'on'}">${_status}</span></div>
     <div class="hint" style="line-height:1.9;margin-bottom:10px">
       ${_acctHint}<br>
       设备码：<b style="font-family:ui-monospace,monospace">${esc(_devId.slice(0, 12))}</b>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      ${_acct ? '<button class="btn sm" data-act="logout">退出登录</button>' : (_expired ? '<button class="btn sm primary" data-act="relogin">重新登录</button>' : '<button class="btn sm" data-act="gen-key">生成新激活码</button>')}
+      ${_acct ? '<button class="btn sm" data-act="logout">退出登录</button>' : '<button class="btn sm primary" data-act="relogin">重新登录</button>'}
       <button class="btn sm ghost" data-act="check-upd">检查更新</button>
-      ${(_isAct && !_acct) ? '<button class="btn sm ghost" data-act="logout" style="color:var(--bad);border-color:var(--line)">退出激活</button>' : ''}
     </div>
-    ${_hasPw ? '' : `<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line-2)">
-      <div class="hint" style="margin-bottom:6px">${BANK_LOCKED_MSG}：</div>
-      <div style="display:flex;gap:8px">
-        <input class="inp" id="acct-act-key" placeholder="XXXXXXXX-XXXXXXXX" autocomplete="off" style="flex:1;min-width:0;text-transform:uppercase" />
-        <button class="btn sm" data-act="acct-activate" style="flex:none">解锁</button>
-      </div>
-    </div>`}
-    ${_keys.length ? `<div class="hint" style="margin-top:12px;line-height:1.8">
-      <b>最近生成的激活码（${_keys.length}）：</b><br>
-      ${_keys.slice(0, 6).map(function(k) { return '<span style="font-family:ui-monospace,monospace">' + esc(k.key) + '</span> <span style="color:var(--text-3)">' + esc(k.who || '未标注') + ' · ' + esc(k.at) + '</span>'; }).join('<br>')}
-    </div>` : ''}
   </div>`;
   return `<div class="view">
-    ${meHead('账号与解锁')}
+    ${meHead('账号与同步')}
     ${offlineNotice()}
     ${accountBox}
     <a class="btn" href="#/me/sync">学习档案 · 换手机不丢记录 →</a>
-    <p class="hint" style="margin:0">登录后可同步错题、笔记、收藏、每日目标与学习天数到自己的账号；不公开、不生成分享码。加密题库是可选功能，需要单独的激活码。</p>
+    <p class="hint" style="margin:0">登录后可下载公开加密题库，并同步错题、笔记、收藏、每日目标与学习天数到自己的账号；不公开、不生成分享码。</p>
   </div>`;
 }
 
@@ -3566,7 +3552,7 @@ function viewMeSync() {
       <button class="btn primary" data-act="sync-push" ${_hasTok ? '' : 'disabled'}>同步到云端（先合并再上传）</button>
       <button class="btn" data-act="sync-pull" ${_hasTok ? '' : 'disabled'}>从云端恢复（先预览）</button>
     </div>
-    <p class="hint" style="margin:10px 0 0">同步默认手动触发，不会在后台偷偷跑。两个设备都刷过同一题时，取时间较新的那条记录。${_hasTok ? '' : ' 先到「账号与解锁」登录。'}</p>
+    <p class="hint" style="margin:10px 0 0">同步默认手动触发，不会在后台偷偷跑。两个设备都刷过同一题时，取时间较新的那条记录。${_hasTok ? '' : ' 请重新登录账号。'}</p>
   </div>`;
   return `<div class="view">
     ${meHead('学习档案')}
@@ -3737,8 +3723,8 @@ function viewMeCloud() {
     : '';
   const cloudState = !cloud
     ? (cloudToken() ? '<div class="hint">点「刷新」看看云端有哪些</div>'
-       : (accountExpired() ? '<div class="hint" style="color:var(--bad)">登录已过期，请先到「账号与解锁」重新登录，再刷新云端题库</div>'
-          : '<div class="hint">登录后才能使用云端题库（先到「账号与解锁」登录）</div>'))
+    : (accountExpired() ? '<div class="hint" style="color:var(--bad)">登录已过期，请重新登录后再刷新云端题库</div>'
+      : '<div class="hint">登录后才能使用云端题库</div>'))
     : cloud.state === 'loading' ? '<div class="hint">读取中…</div>'
     : cloud.state === 'error' ? `<div class="hint" style="color:var(--bad)">${esc(cloud.msg)}</div>`
     : (cloudRows || '<div class="hint">云端还没有题库</div>');
@@ -3753,18 +3739,25 @@ function viewMeCloud() {
       ${cloudState}
     </div>`;
   const serverBox = `<div class="card pad">
-      <div class="sec-h"><b>加密题库 · 在线更新</b><span class="hint">需激活密钥</span></div>
+      <div class="sec-h"><b>公开加密题库</b><span class="hint">登录后自动解锁</span></div>
+      <p class="hint" style="margin:0 0 10px">登录后可直接下载；只包含公开分类，个人题库不在下载范围。题库在本地解密后导入。</p>
       <div class="stack">
-        <button class="btn" data-act="enc-dl">下载加密题库（需激活密钥）</button>
-        <button class="btn" data-act="enc-full">下载全量加密题库（44,911 题）</button>
-        <button class="btn" data-act="enc-cat">按分类下载（加密版）</button>
+        <button class="btn" data-act="enc-dl">下载公开加密题库（技术版）</button>
+        <button class="btn" data-act="enc-full">下载全部公开题库（41,608 题）</button>
+        <button class="btn" data-act="enc-cat">按公开分类下载（加密版）</button>
         <button class="btn ghost" data-act="server-check" ${ck && ck.state === 'loading' ? 'disabled' : ''}>检查服务器题库更新</button>
       </div>
-      ${hasBankPassword() ? '' : `<p class="hint" style="margin:8px 0 0">${BANK_LOCKED_MSG}</p>`}
       ${dlBox}
       ${ckBox}
       <details class="fold" data-native style="margin-top:10px"><summary>高级信息 · 题库来源</summary>
-        <p class="hint" style="margin:8px 0 0">加密题库由服务器提供，本地解密后导入。源：${esc(SERVER_BANK)}<br>题库已加密（AES-256），服务端只提供 .enc 文件。</p>
+        <p class="hint" style="margin:8px 0 0">公开加密题库由服务器提供，本地解密后导入。源：${esc(SERVER_BANK)}<br>题库已加密（AES-256），服务端只提供 .enc 文件；下载接口需要登录状态。</p>
+      </details>
+      <details class="fold" data-native style="margin-top:10px"><summary>高级 · 有旧版激活密钥？</summary>
+        <p class="hint" style="margin:0 0 8px">正常使用不需要。登录后公开加密题库已自动可用；只有旧版激活密钥 / 管理员才需要在这里输入。</p>
+        <div style="display:flex;gap:8px">
+          <input class="inp" id="acct-act-key" placeholder="XXXXXXXX-XXXXXXXX" autocomplete="off" style="flex:1;min-width:0;text-transform:uppercase" />
+          <button class="btn sm" data-act="acct-activate" style="flex:none">使用激活密钥</button>
+        </div>
       </details>
     </div>`;
   if (!cloud && cloudToken()) setTimeout(function () { void cloudRefresh(); }, 0);
@@ -3843,7 +3836,7 @@ function viewMeAbout() {
     ${meHead('关于与反馈')}
     <div class="card pad">
       <div class="subhead">刷题 v${esc(APP_VERSION)}</div>
-      <p class="hint" style="margin:0">无广告 · 离线优先 · MIT 开源。题库与答题记录默认只存在这台设备，只有你登录账号、同步学习档案、上传云端题库或下载加密题库时才会联网。</p>
+      <p class="hint" style="margin:0">无广告 · 离线优先 · MIT 开源。使用前必须登录账号；题库与答题记录默认保存在本机，同步学习档案、上传/下载云端题库或下载加密题库时才会联网。</p>
     </div>
     <div class="stack">
       <a class="btn" href="${esc(FEEDBACK_URL)}" target="_blank" rel="noopener">意见与需求：想加什么都可以提</a>
@@ -4232,6 +4225,8 @@ function paintDownload(force) {
 }
 
 async function downloadServerBank() {
+  var tok = accountToken();
+  if (!tok) { toast('请先登录账号'); return; }
   if (S.manage.dl && S.manage.dl.state === 'loading') return;
   S.manage.export = null;
   S.manage.check = null;
@@ -4239,7 +4234,7 @@ async function downloadServerBank() {
   render();
   const url = bankUrl();
   try {
-    const res = await fetch(url, { cache: 'no-store' });
+    const res = await fetch(url, { cache: 'no-store', headers: { 'X-Quiz-Token': tok } });
     if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + res.statusText);
     const total = Number(res.headers.get('content-length')) || 0;
     let text = '', got = 0;
@@ -4286,21 +4281,23 @@ async function downloadServerBank() {
 }
 
 async function checkServerBank() {
+  var tok = accountToken();
+  if (!tok) { toast('请先登录账号'); return; }
   if (S.manage.check && S.manage.check.state === 'loading') return;
   S.manage.check = { state: 'loading', msg: '正在向服务器查询…' };
   render();
   const url = bankUrl();
   try {
-    const res = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+    const res = await fetch(url, { method: 'HEAD', cache: 'no-store', headers: { 'X-Quiz-Token': tok } });
     if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + res.statusText);
     const len = Number(res.headers.get('content-length')) || 0;
     const lm = res.headers.get('last-modified') || '';
     const prev = META.serverBank;
     let verdict;
     if (!len) verdict = '服务器没有返回 Content-Length，无法比对大小。';
-    else if (!prev) verdict = `服务器题库 ${fmtMB(len)}，本地 ${QIDX.length} 题；还没下载过，点上面「下载全量加密题库」或「按分类下载」。`;
-    else if (prev.len === len) verdict = `服务器加密题库 ${fmtMB(len)}，和上次下载的一致（本地 ${QIDX.length} 题）。`;
-    else verdict = `服务器题库 ${fmtMB(len)}，上次下载 ${fmtMB(prev.len)}（本地 ${QIDX.length} 题）——服务器有更新，点「下载全量加密题库」重新拉一次。`;
+    else if (!prev) verdict = `服务器公开题库 ${fmtMB(len)}，本地 ${QIDX.length} 题；还没下载过，点上面「下载全部公开题库」或「按公开分类下载」。`;
+    else if (prev.len === len) verdict = `服务器公开题库 ${fmtMB(len)}，和上次下载的一致（本地 ${QIDX.length} 题）。`;
+    else verdict = `服务器题库 ${fmtMB(len)}，上次下载 ${fmtMB(prev.len)}（本地 ${QIDX.length} 题）——服务器有更新，点「下载全部公开题库」重新拉一次。`;
     S.manage.check = { state: 'done', msg: verdict + (lm ? `\n文件时间：${lm}` : '') };
     toast('检查完成');
     render();
@@ -4332,6 +4329,11 @@ function afterRender() {
 const VIEWS = ['home', 'quiz', 'wrong', 'stats', 'edit', 'me', 'exam', 'examhist'];
 function render() {
   const app = $('#app');
+  // v2.4.2：统一门禁——任何内部跳转/状态变化只要没有登录 token，都只能渲染登录页
+  if (!accountToken() && S.view !== 'activate') {
+    S.view = 'activate'; S.mePage = ''; studyStop();
+    try { history.replaceState(null, '', '#/home'); } catch (e) {}
+  }
   if (S.view === 'manage') { S.view = 'me'; if (!S.mePage) S.mePage = 'bank'; }
   let html = '';
   if (S.view === 'home') html = viewHome();
@@ -4409,6 +4411,12 @@ function render() {
 }
 
 async function route(first) {
+  // v2.4.2：任何 hash/深链/返回键进入应用前先验证账号登录态
+  if (!accountToken()) {
+    S.view = 'activate'; S.mePage = ''; studyStop();
+    try { history.replaceState(null, '', '#/home'); } catch (e) {}
+    render(); return;
+  }
   let raw = (location.hash || '#/home').replace(/^#\/?/, '') || 'home';
   let page = '';
   if (raw.indexOf('me/') === 0) { page = raw.slice(3); raw = 'me'; }
@@ -4418,6 +4426,11 @@ async function route(first) {
   else if (raw === 'manage') { raw = 'me'; if (!page) page = 'bank'; }
   S.mePage = (raw === 'me') ? page : '';
   S.view = (raw === 'me' || VIEWS.includes(raw)) ? raw : 'home';
+  if (S.view === 'activate') {
+    // 已登录时不存在登录页：旧链接/返回键落到 activate 也直接进练习
+    S.view = 'home';
+    try { history.replaceState(null, '', '#/home'); } catch (e) {}
+  }
   if (S.view === 'quiz') {
     if (!S.queue.length && !S.summary) {
       if (!(await restoreSession())) {
@@ -4709,9 +4722,10 @@ async function onClick(e) {
           var nm = r.user || aUser;
           setAccount(nm, r.token || '');
           setActivated('账号:' + nm, r.pw || '');
+          try { localStorage.removeItem('shuati_local_mode'); localStorage.removeItem('shuati_try_mode'); } catch (e) {}
           if (am) am.textContent = '成功，正在进入...';
           S.manage.cloud = null;
-          setTimeout(function() { go('home'); toast(r.pw ? '欢迎回来，' + nm : '欢迎回来，' + nm + '；加密题库需激活码解锁'); }, 500);
+          setTimeout(function() { go('home'); toast('欢迎回来，' + nm); }, 500);
         } else {
           if (am) am.textContent = (r && r.err) || '失败';
         }
@@ -4815,71 +4829,20 @@ async function onClick(e) {
       localStorage.removeItem('shuati_activated');
       localStorage.removeItem('shuati_act_key');
       localStorage.removeItem('shuati_bank_pw');
+      localStorage.removeItem('shuati_local_mode');
+      localStorage.removeItem('shuati_try_mode');
       clearAccount();
       S.view = 'activate';
+      S.mePage = '';
+      try { history.replaceState(null, '', '#/home'); } catch (e) {}
       render();
       toast(isAcct ? '已退出登录' : '已退出激活');
     })();
     return;
   }
-  if (act === 'local-mode') {
-    localStorage.setItem('shuati_local_mode', '1');
-    S.tryMode = false;
-    S.view = 'home';
-    S.mePage = '';
-    try { history.replaceState(null, '', '#/home'); } catch (e) {}
-    render();
-    if (ownQCount() === 0) {
-      // 纯新用户：主按钮「导入我的题库」＝直接打开文件选择；已有题库则直接进练习
-      IMPORT_OVERWRITE = false;
-      var fi = document.getElementById('file');
-      if (fi) fi.click();
-    } else {
-      toast('本地模式：自己的题库不用激活，存在这台设备里');
-    }
-    return;
-  }
-  if (act === 'try-demo') {
-    void (async function() {
-      try {
-        var res = await fetch('mock-qbank.jsonl', { cache: 'no-store' });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        var txt = await res.text();
-        var parsed = parseBank(txt);
-        if (!parsed.items.length) throw new Error('示例题库为空');
-        var items = parsed.items.slice(0, 10);
-        showProgress('正在准备试做题目...');
-        try { await importItems(items, true, updateProgress); }
-        finally { hideProgress(); }
-        localStorage.setItem('shuati_try_mode', '1');
-        S.tryMode = true;
-        toast('已准备 ' + items.length + ' 道示例题');
-        void start(null, items.map(function(x) { return x.id; }), { label: '示例题' });
-      } catch (e) {
-        toast('加载示例失败：' + (e && e.message ? e.message : e));
-      }
-    })();
-    return;
-  }
-  if (act === 'admin-mode') {
-    void (async function() {
-      var tok = await askInput('管理员 token', '');
-      if (!tok) return;
-      try {
-        var r = await genActivationKey(tok.trim());
-        if (r && r.ok) {
-          var msg = document.getElementById('act-msg');
-          // 2026-12-11：r.ttl / r.key 来自服务器响应（fetch /quiz/keygen），
-          // 拼进 innerHTML 就是「网络数据 → 解析型 sink」，必须转义。
-          // 本文件早就有 esc()，这里只是漏用了（check-secrets R3 抓到的）。
-          if (msg) msg.innerHTML = '新激活码（<b>' + esc(r.ttl) + '</b> 秒内有效）:<br><b style="font-size:var(--fs-lg);letter-spacing:2px">' + esc(r.key) + '</b>';
-          toast('已生成，复制给用户');
-        } else {
-          toast('生成失败');
-        }
-      } catch (e) { toast('失败：' + (e && e.message ? e.message : e)); }
-    })();
-    return;
+  if (act === 'local-mode' || act === 'try-demo' || act === 'admin-mode' || act === 'do-activate') {
+    // v2.4.2：强制账号登录；旧的免登录/试做/未登录激活入口一律关闭
+    toast('请先登录账号'); return;
   }
   if (act === 'submit-qa') {
     var qid = el.dataset.id;
@@ -5157,6 +5120,13 @@ function isTypingTarget(t) {
   return !!(t.closest && t.closest('input,textarea,select,[contenteditable=""],[contenteditable="true"]'));
 }
 function onKey(e) {
+  // v2.4.2：强制登录页——输入框回车等同点「登录」
+  if (S.view === 'activate' && e.key === 'Enter' && e.target && (e.target.id === 'acct-user' || e.target.id === 'acct-pass')) {
+    e.preventDefault();
+    var lb = document.querySelector('[data-act="acct-login"]');
+    if (lb) lb.click();
+    return;
+  }
   if (S.view !== 'quiz' || !S.queue.length) return;
   // v1.9（M-11）：输入/编辑中、输入法组合中、弹层打开或带修饰键时，一律不判题不跳题
   if (e.isComposing || e.keyCode === 229) return;
