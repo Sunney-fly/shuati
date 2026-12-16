@@ -718,6 +718,7 @@ let QIDX = [];              // 题库索引（id+分类+难度，轻量）
 let QM = new Map();         // id -> question（只装当前窗口，按需加载）
 let R = new Map();          // id -> {id,right,wrong,last,inWrong,ts}
 let DAYS = {};              // 'YYYY-MM-DD' -> 答题次数
+let DAYACC = {};            // v2.1.2：'YYYY-MM-DD' -> { cor: 答对数, cn: 计入正确率的作答数 }（老数据没有 cn → 不显示当日正确率）
 let META = {};              // {last, autoseed, ...}
 const S = {
   view: 'home', queue: [], idx: 0,
@@ -1395,7 +1396,7 @@ function checkAchievements() {
 }
 
   /* ==================== App 内自动更新（2026-12-09） ==================== */
-var APP_VERSION = '2.1.1';   // 每次发版改这里
+var APP_VERSION = '2.1.2';   // 每次发版改这里
   var UPDATE_URL = 'https://nanmount-r-ain.cn/quiz/app/version.json';
   var REPO_URL = 'https://github.com/Sunney-fly/shuati';          // 开源源码 / 更新日志
   var FEEDBACK_URL = 'https://nanmount-r-ain.cn/quiz/feedback.html?v=' + encodeURIComponent(APP_VERSION);  // 意见与需求
@@ -1488,6 +1489,7 @@ async function boot() {
     QM = new Map();   // 正文按需加载，启动不读
     R = new Map(rs.map(r => [r.id, r]));
     DAYS = Object.fromEntries(ds.map(d => [d.d, d.n]));
+    DAYACC = Object.fromEntries(ds.map(d => [d.d, { cor: Number(d.cor) || 0, cn: Number(d.cn) || 0 }]));
     META = Object.fromEntries(ms.map(m => [m.k, m.v]));
   } catch (e) {
     console.error(e);
@@ -1745,24 +1747,26 @@ async function judgeChoice(q, picked) {
 async function applyResult(q, ok, opt) {
   opt = opt || {};
   const r = R.get(q.id) || { id: q.id, right: 0, wrong: 0, inWrong: false, ts: 0 };
+  const wasWrong = !!r.inWrong;                 // v2.1.2：任何路径答对都移出错题本（原来只有「错题重做」会话才移出）
   ok ? r.right++ : r.wrong++;
   if (!ok) { r.rev = 0; r.nextRev = nextRevTime(r); }
   else { r.rev = Math.min((r.rev || 0) + 1, REV_STEPS.length - 1); r.nextRev = nextRevTime(r); }
   r.last = ok ? 'right' : 'wrong';
   r.ts = Date.now();
   if (!ok) r.inWrong = true;
-  else if (opt.fromWrong) r.inWrong = false;   // 错题重做答对 → 移出
+  else r.inWrong = false;
   R.set(q.id, r);
   await dbPut('records', r);
 
   // v1.8（G-05）：只 +答题数，保留同一天记录里的 sec（以前整条覆盖把学习时长清零）
-  await updateDay(dayKey(), function(rec) { rec.n += 1; });
+  // v2.1.2：同时记当日正确数/计入数（cn），供进度页「近 7 天正确率」用
+  await updateDay(dayKey(), function(rec) { rec.n += 1; rec.cn += 1; if (ok) rec.cor += 1; });
   scheduleAchvCheck();
   if (opt.silent) return r;
 
   if (ok) S.resOk = (S.resOk || 0) + 1; else S.resBad = (S.resBad || 0) + 1;
   S.summary = null;
-  if (ok && opt.fromWrong) toast('答对了，已移出错题本');
+  if (ok && wasWrong) toast('答对了，已移出错题本');
   else if (!ok) toast('已记入错题本');
   return r;
 }
@@ -2058,10 +2062,12 @@ function updateDay(d, fn) {
     return (async function() {
       var cur = null;
       try { cur = await dbGet('days', d); } catch (e) { cur = null; }
-      var rec = { d: d, n: (cur && Number(cur.n)) || 0, sec: (cur && Number(cur.sec)) || 0 };
+      var rec = { d: d, n: (cur && Number(cur.n)) || 0, sec: (cur && Number(cur.sec)) || 0,
+                  cor: (cur && Number(cur.cor)) || 0, cn: (cur && Number(cur.cn)) || 0 };
       fn(rec);
       DAYS[d] = rec.n;
-      await dbPut('days', { d: d, n: rec.n, sec: rec.sec });
+      DAYACC[d] = { cor: rec.cor, cn: rec.cn };
+      await dbPut('days', { d: d, n: rec.n, sec: rec.sec, cor: rec.cor, cn: rec.cn });
       return rec;
     })();
   };
@@ -2169,6 +2175,7 @@ function viewHome() {
   const samples = sampleQCount();
   const own = ownQCount();
   const goal = dailyGoal(), done = todayDone(), pctv = Math.min(100, Math.round(done / goal * 100));
+  const due = dueReview();   // v2.1.2：首页直接显示今天到期要复习的错题
   const hit = done >= goal;
   const rate = o.att ? pct(o.cor, o.att) : '—';
   // 纯新用户（只有示例题）→ 唯一实心主按钮「导入我的题库」；已有自己的题库 → 「继续刷题」。
@@ -2238,6 +2245,7 @@ function viewHome() {
       <div class="daily-bar"><i style="width:${pctv}%"></i></div>
       <div class="daily-f"><span class="hint">${hit ? '今日目标已达成' : '还差 ' + (goal - done) + ' 题'}</span><button class="linkbtn" data-act="goal-edit">改目标</button></div>
     </div>
+    ${due.length ? `<div class="card due-card home-due"><div><b>今天该复习 ${due.length} 题</b><div class="hint">到期错题 · 1 / 2 / 4 / 7 / 15 / 30 天间隔</div></div><button class="btn sm primary" data-act="rev-run">开始复习</button></div>` : ''}
     ${importCard}
     ${resume}
     ${QIDX.length ? `<div class="cta-wrap"><button class="btn ${own ? 'primary' : ''} btn-hero" data-act="start-all">${startLabel}</button></div>` : ''}
@@ -2488,6 +2496,7 @@ async function examSubmit(auto) {
   stopExamTimer();
   // 判分 + 写记录
   let right = 0, wrong = 0, blank = 0;
+  const items = [];   // v2.1.2：每题的作答快照，交卷后存入 META.examHistory 供回看
   for (const id of E.ids) {
     const picked = E.answers[id] || [];
     // v2.0（P1）：正文不在窗口里就回库读一次，别把「没载入」当成「没答」判成 0 分
@@ -2496,14 +2505,15 @@ async function examSubmit(auto) {
       q = await dbGet('questions', id);
       if (q) QM.set(id, q);
     }
-    if (!q) { blank++; continue; }
-    if (!picked.length) { blank++; continue; }
+    if (!q) { blank++; items.push({ id: id, picked: [], ok: false, blank: true }); continue; }
+    if (!picked.length) { blank++; items.push({ id: id, picked: [], ok: false, blank: true }); continue; }
     const A = answerLetters(q);
     // v1.9（M-10）：主观题自评「我会」按对结算，「不会」按错结算；未答仍是 blank，不进错题本
     const ok = q.qtype !== 'choice'
       ? (picked.length === 1 && picked[0] === 'SELF_OK')
       : (!A.text && sameSet(picked, A.letters));
     if (ok) right++; else wrong++;
+    items.push({ id: id, picked: picked.slice(0, 8), ok: ok });
     // v2.0（止血）：模考不再自己写 records，统一走 applyResult。
     // v1.9 的病：模考错题只写 inWrong，不写 rev/nextRev → 错题本显示「未安排」、
     // dueReview() 永远 0、今日目标与连续天数也不动。现在两条路径同一套语义。
@@ -2511,6 +2521,20 @@ async function examSubmit(auto) {
     bumpStreak(ok);
   }
   E.result = { right, wrong, blank, total: E.ids.length };
+  E.histId = 'eh-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+  // v2.1.2：模考成绩与逐题作答落库（原来只在内存 E.result，刷新就没了）；只留最近 20 次
+  const hist = {
+    id: E.histId, ts: E.submitTs || Date.now(), total: E.ids.length,
+    right: right, wrong: wrong, blank: blank,
+    usedMs: Math.max(0, (E.submitTs || Date.now()) - E.startTs),
+    mins: Math.round((E.limitMs || 0) / 60000), cat: S.examCat || '', auto: !!auto, items: items,
+  };
+  try {
+    const hs = Array.isArray(META.examHistory) ? META.examHistory.slice() : [];
+    if (!hs.some(function(h) { return h && h.id === hist.id; })) hs.unshift(hist);
+    META.examHistory = hs.slice(0, 20);
+    await dbPut('meta', { k: 'examHistory', v: META.examHistory });
+  } catch (e) { console.error(e); }
   S.summary = null;
   if (wrong) toast('错题已进错题本，并排进复习计划');
   render();
@@ -2641,6 +2665,52 @@ function radarSVG(input) {
     '<polygon points="' + dpts + '" fill="var(--accent)" fill-opacity=".16" stroke="var(--accent)" stroke-width="1.6" stroke-linejoin="round"/>' +
     dots + labels + '</svg>';
 }
+/* v2.1.2：模考回看 —— 只看已落库的历史快照（META.examHistory），不改本次作答 */
+function viewExamHist() {
+  const h = S.examHistOpen;
+  if (!h || !Array.isArray(h.items)) {
+    return `<div class="view"><div class="card pad empty"><div class="empty-h">找不到这份模考记录</div><a class="btn primary" href="#/stats">回进度</a></div></div>`;
+  }
+  const score = h.total ? Math.round(h.right / h.total * 100) : 0;
+  const used = Math.max(0, Math.round((h.usedMs || 0) / 1000));
+  const dt = new Date(h.ts || Date.now());
+  const when = (dt.getMonth() + 1) + '/' + dt.getDate() + ' ' + String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0');
+  const rows = h.items.map(function(it, i) {
+    const q = QM.get(it.id);
+    let ans = '未答', ref = '';
+    if (q) {
+      if (q.qtype === 'choice') {
+        const A = answerLetters(q);
+        ans = (it.picked && it.picked.length) ? it.picked.join('') : '未答';
+        ref = A.text ? String(q.answer || '') : A.letters.join('');
+      } else {
+        ans = (it.picked && it.picked[0] === 'SELF_OK') ? '自评：会' : ((it.picked && it.picked[0] === 'SELF_NO') ? '自评：不会' : '未答');
+        ref = String(q.answer || '').slice(0, 300);
+      }
+    }
+    const stTxt = it.ok ? '答对' : (it.blank ? '未答' : '答错');
+    const stCol = it.ok ? 'var(--accent)' : (it.blank ? 'var(--text-3)' : 'var(--bad)');
+    return `<div class="card pad" style="margin-top:8px">
+      <div class="sec-h"><span class="hint">${i + 1} / ${h.items.length}</span><span class="chip" style="color:${stCol}">${stTxt}</span></div>
+      <div style="font-weight:500">${q ? esc(q.q) : '（题目已被删除）'}</div>
+      <div class="hint" style="margin-top:6px">你的答案：${esc(ans)}${ref ? '　参考答案：' + esc(ref) : ''}</div>
+      ${q && q.a ? `<details class="fold" style="margin-top:6px"><summary>解析</summary><div style="margin-top:6px">${md(q.a)}</div></details>` : ''}
+    </div>`;
+  }).join('');
+  return `<div class="view">
+    <div class="page-h"><h1>模考回看</h1><span class="sub">${when}${h.auto ? ' · 超时交卷' : ''}</span></div>
+    <div class="card pad" style="text-align:center"><div style="font-size:var(--fs-2xl);font-weight:700;color:${score >= 60 ? 'var(--accent)' : 'var(--bad)'}">${score}</div><div class="hint">得分（满分 100）</div></div>
+    <div class="card pad"><div style="display:flex;justify-content:space-around;text-align:center">
+      <div><b>${Number(h.right) || 0}</b><div class="hint">答对</div></div>
+      <div><b>${Number(h.wrong) || 0}</b><div class="hint">答错</div></div>
+      <div><b>${Number(h.blank) || 0}</b><div class="hint">未答</div></div>
+      <div><b>${fmtMs(used * 1000)}</b><div class="hint">用时</div></div>
+    </div></div>
+    ${rows || '<div class="hint">这次考试没有可回看的题目。</div>'}
+    <button class="btn ghost" data-act="exam-hist-back" style="margin-top:10px">回进度</button>
+  </div>`;
+}
+
 function viewStats() {
   const o = overall();
   const cats = catStats();
@@ -2652,6 +2722,18 @@ function viewStats() {
   const st = achvState();
   const gotN = ACHV_LIST.filter(function(a) { return !!st[a.id]; }).length;
   const nextA = ACHV_LIST.find(function(a) { return !st[a.id]; });
+  // v2.1.2：按天的正确率（只统计带 cn 的新口径数据，老数据不瞎算）；模考历史回看
+  const accDays = lastNDays(7).map(function(d) {
+    var a = DAYACC[d.k];
+    return { label: d.label, cn: (a && a.cn) || 0, pct: (a && a.cn) ? Math.round(a.cor / a.cn * 100) : 0 };
+  }).filter(function(d) { return d.cn > 0; });
+  const hist = Array.isArray(META.examHistory) ? META.examHistory : [];
+  const histRows = hist.length ? hist.map(function(h) {
+    var dt = new Date(h.ts || Date.now());
+    var when = (dt.getMonth() + 1) + '/' + dt.getDate() + ' ' + String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0');
+    var sc = h.total ? Math.round(h.right / h.total * 100) : 0;
+    return `<div class="row" style="align-items:center"><span class="k">${when} · ${Number(h.total) || 0} 题 · ${sc} 分</span><span class="v"><button class="btn sm ghost" data-act="exam-hist" data-id="${esc(h.id)}">回看</button></span></div>`;
+  }).join('') : '<p class="hint" style="margin:0">还没有模考记录。完成一次模拟考试后，这里可以回看成绩与每题答案。</p>';
   return `<div class="view">
     <div class="page-h"><h1>进度</h1><span class="sub">本地统计</span></div>
     <div class="kpi-strip" aria-label="关键数字">
@@ -2666,6 +2748,10 @@ function viewStats() {
       return `<div class="card pad"><div class="sec-h"><b>近 7 天</b><span class="hint">共 ${totaln} 次作答</span></div>
         <div class="bars">${days.map(d => `<div class="bar-col" title="${d.label} · ${d.n} 次"><span class="bar-n">${d.n || ''}</span><i style="height:${Math.max(2, Math.round(d.n / max * 100))}%"></i><span class="bar-l">${d.label}</span></div>`).join('')}</div></div>`;
     })()}
+    <div class="card" style="padding:14px 0 4px;overflow:hidden">
+      <div class="sec-h" style="padding:0 14px"><b>近 7 天正确率</b><span class="hint">每日作答</span></div>
+      ${accDays.length ? `<table class="tbl"><tr><th>日期</th><th class="r">作答</th><th class="r">正确率</th></tr>${accDays.map(d => `<tr><td>${esc(d.label)}</td><td class="r">${d.cn}</td><td class="r"><span class="mini-bar"><i style="width:${d.pct}%"></i></span>${d.pct}%</td></tr>`).join('')}</table>` : '<p class="hint" style="padding:0 14px 10px;margin:0">还没有可统计的数据，再答几题就能看到每天的正确率。</p>'}
+    </div>
     ${cats.length ? `<div class="card" style="padding:14px 0 4px;overflow:hidden">
       <div class="sec-h" style="padding:0 14px"><b>分类正确率</b><span class="hint">按题量排序</span></div>
       <table class="tbl">
@@ -2689,6 +2775,9 @@ function viewStats() {
     <details class="fold" data-native><summary>成就 ${gotN} / ${ACHV_LIST.length}${nextA ? ' · 下一枚：' + esc(nextA.name) : ' · 已全部解锁'}</summary>
       <div class="card pad"><div class="achv-grid">${ACHV_LIST.map(function(a) { var got = !!st[a.id]; return `<div class="achv ${got ? 'got' : ''}" title="${esc(a.desc)}"><span class="achv-i" aria-hidden="true">${got ? '✓' : '·'}</span><span class="achv-n">${esc(a.name)}</span></div>`; }).join('')}</div>
       <div class="hint" style="margin-top:8px">每枚成就的说明：把鼠标停在徽章上，或长按查看。</div></div>
+    </details>
+    <details class="fold" data-native><summary>模考记录${hist.length ? ' · ' + hist.length + ' 次' : ''}</summary>
+      <div class="card rows">${histRows}</div>
     </details>
     <details class="fold" data-native><summary>累计数据</summary>
       <div class="card rows">
@@ -3539,10 +3628,12 @@ async function restoreAll(file) {
     if (!d || typeof d !== 'object') return null;
     const k = String(d.d || '');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(k)) return null;
-    return { d: k, n: Math.max(0, num(d.n, 0)), sec: Math.max(0, num(d.sec, 0)) };
+    return { d: k, n: Math.max(0, num(d.n, 0)), sec: Math.max(0, num(d.sec, 0)),
+             cor: Math.max(0, num(d.cor, 0)), cn: Math.max(0, num(d.cn, 0)) };
   }).filter(Boolean);
   const META_OK = { dailyGoal: 1, wrongSort: 1, shuffleOptions: 1, fontScale: 1, haptic: 1, sound: 1,
-                    practiceCat: 1, practiceScope: 1, practiceQtype: 1, bestStreak: 1, autoseed: 1, last: 1 };
+                    practiceCat: 1, practiceScope: 1, practiceQtype: 1, bestStreak: 1, autoseed: 1, last: 1,
+                    examHistory: 1 };
   const meta = (Array.isArray(p.meta) ? p.meta : []).map(function(m) {
     if (!m || typeof m !== 'object') return null;
     const k = String(m.k || '');
@@ -3553,6 +3644,25 @@ async function restoreAll(file) {
     else if (k === 'last') v = (v && typeof v === 'object' && Array.isArray(v.ids)) ? v : null;
     else if (k === 'wrongSort') v = v === 'times' ? 'times' : 'recent';
     else if (k === 'practiceQtype') v = QTYPE_OK[v] ? v : '';
+    else if (k === 'examHistory') {
+      // v2.1.2：模考历史只收已知字段 + 类型收敛，最多 20 次；未知内容一律丢
+      v = (Array.isArray(v) ? v.slice(0, 20) : []).map(function(h) {
+        if (!h || typeof h !== 'object' || !Array.isArray(h.items)) return null;
+        var id = String(h.id || '');
+        if (!/^eh-[a-z0-9-]{3,40}$/.test(id)) return null;
+        return {
+          id: id, ts: Math.max(0, num(h.ts, 0)), total: Math.max(0, num(h.total, 0)),
+          right: Math.max(0, num(h.right, 0)), wrong: Math.max(0, num(h.wrong, 0)), blank: Math.max(0, num(h.blank, 0)),
+          usedMs: Math.max(0, num(h.usedMs, 0)), mins: Math.max(0, num(h.mins, 0)), cat: String(h.cat || '').slice(0, 60),
+          auto: !!h.auto,
+          items: h.items.slice(0, 100).map(function(it) {
+            if (!it || typeof it !== 'object' || it.id == null) return null;
+            return { id: String(it.id), ok: !!it.ok, blank: !!it.blank,
+                     picked: Array.isArray(it.picked) ? it.picked.filter(function(x) { return typeof x === 'string' || typeof x === 'number'; }).slice(0, 8).map(String) : [] };
+          }).filter(Boolean),
+        };
+      }).filter(Boolean);
+    }
     else v = String(v == null ? '' : v).slice(0, 200);
     return { k: k, v: v };
   }).filter(Boolean);
@@ -3583,7 +3693,9 @@ async function restoreAll(file) {
   QM.clear();
   R = new Map(rs.map(r => [r.id, r]));
   DAYS = Object.fromEntries(days.map(d => [d.d, d.n]));
+  DAYACC = Object.fromEntries(days.map(d => [d.d, { cor: d.cor || 0, cn: d.cn || 0 }]));
   META = Object.fromEntries(meta.map(m => [m.k, m.v]));
+  S.examHistOpen = null;
   applyFontScale();
   render();
   toast(`已恢复：${qs.length} 题 / ${rs.length} 条记录`);
@@ -3819,7 +3931,7 @@ function afterRender() {
 }
 
 /* ---------------- 渲染 & 路由 ---------------- */
-const VIEWS = ['home', 'quiz', 'wrong', 'stats', 'edit', 'me', 'exam'];
+const VIEWS = ['home', 'quiz', 'wrong', 'stats', 'edit', 'me', 'exam', 'examhist'];
 function render() {
   const app = $('#app');
   if (S.view === 'manage') { S.view = 'me'; if (!S.mePage) S.mePage = 'bank'; }
@@ -3831,6 +3943,7 @@ function render() {
   else if (S.view === 'me') html = viewMe();
   else if (S.view === 'activate') html = viewActivate();
   else if (S.view === 'exam') html = viewExam();
+  else if (S.view === 'examhist') html = viewExamHist();
   else html = viewStats();
   app.innerHTML = html;
   // 激活页隐藏底部导航（2026-12-07）
@@ -3850,7 +3963,7 @@ function render() {
   }
   const navOn = (S.view === 'me') ? 'me' : (S.view === 'stats') ? 'stats' : (S.view === 'wrong') ? 'wrong' : 'home';
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.v === navOn));
-  document.title = ({ home: '练习', quiz: '练习 · 作答', wrong: '错题', stats: '进度', edit: '新建题目', me: '我的', exam: '模拟考试', activate: '开始刷题' })[S.view] + ' · 无广告刷题';
+  document.title = ({ home: '练习', quiz: '练习 · 作答', wrong: '错题', stats: '进度', edit: '新建题目', me: '我的', exam: '模拟考试', examhist: '模考回看', activate: '开始刷题' })[S.view] + ' · 无广告刷题';
   afterRender();
 }
 
@@ -3878,6 +3991,11 @@ async function route(first) {
   if (S.view === 'wrong' || S.view === 'stats') {
     const need = [...R.values()].filter(r => r.inWrong && !QM.has(r.id)).map(r => r.id);
     if (need.length) await ensureQ(need);
+  }
+  // v2.1.2：模考回看只需要这份历史里题目的正文
+  if (S.view === 'examhist' && S.examHistOpen && Array.isArray(S.examHistOpen.items)) {
+    const needH = S.examHistOpen.items.map(function(it) { return it && it.id; }).filter(function(id) { return id && !QM.has(id); });
+    if (needH.length) await ensureQ(needH);
   }
   // v2.0（止血）：上面的预热可能把「正在刷的那道题」挤出正文窗口（QM 超限只留本次 ids），
   // 回到刷题页时补一次，避免直接抛「这道题载入失败或已被删除」。
@@ -4374,6 +4492,13 @@ async function onClick(e) {
   }
   if (act === 'exam-again') { S.exam = null; void examStart(S.examSize, S.examMins); return; }
   if (act === 'exam-exit') { S.exam = null; stopExamTimer(); go('home'); return; }
+  if (act === 'exam-hist') {
+    var hs = Array.isArray(META.examHistory) ? META.examHistory : [];
+    var he = hs.find(function(x) { return x && x.id === el.dataset.id; });
+    if (!he) { toast('这条模考记录找不到了'); return; }
+    S.examHistOpen = he; go('examhist'); return;
+  }
+  if (act === 'exam-hist-back') { S.examHistOpen = null; go('stats'); return; }
   if (act === 'w-sort') {
     void setWrongSort(el.dataset.v).then(() => { render(); });
     return;
@@ -4397,7 +4522,8 @@ async function onClick(e) {
     (async () => {
       await dbClear(['records', 'days']);
       await dbPut('meta', { k: 'last', v: null });
-      R = new Map(); DAYS = {}; META.last = null;
+      await dbPut('meta', { k: 'examHistory', v: [] });
+      R = new Map(); DAYS = {}; DAYACC = {}; META.last = null; META.examHistory = [];
       toast('学习记录已清空');
       render();
     })();
@@ -4774,7 +4900,7 @@ async function syncCall(path, body) {
 async function archiveBuild() {
   var daysRecs = [];
   try { daysRecs = await dbAll('days'); } catch (e) { daysRecs = []; }
-  var days = daysRecs.map(function(d) { return { d: d.d, n: Number(d.n) || 0, sec: Number(d.sec) || 0 }; });
+  var days = daysRecs.map(function(d) { return { d: d.d, n: Number(d.n) || 0, sec: Number(d.sec) || 0, cor: Number(d.cor) || 0, cn: Number(d.cn) || 0 }; });
   var records = [];
   R.forEach(function(r) {
     if (!r || !r.id) return;
@@ -4788,7 +4914,7 @@ async function archiveBuild() {
   });
   var meta = {};
   ['dailyGoal', 'practiceCat', 'practiceScope', 'practiceQtype', 'wrongSort',
-   'shuffleOptions', 'fontScale', 'haptic', 'sound', 'bestStreak'].forEach(function(k) {
+   'shuffleOptions', 'fontScale', 'haptic', 'sound', 'bestStreak', 'examHistory'].forEach(function(k) {
     if (META[k] !== undefined && META[k] !== null) meta[k] = META[k];
   });
   return {
@@ -4827,12 +4953,13 @@ function archiveMerge(localArc, remoteArc) {
 
   var dmap = new Map();
   (remoteArc.days || []).forEach(function(d) {
-    if (d && d.d) dmap.set(d.d, { d: d.d, n: Number(d.n) || 0, sec: Number(d.sec) || 0 });
+    if (d && d.d) dmap.set(d.d, { d: d.d, n: Number(d.n) || 0, sec: Number(d.sec) || 0, cor: Number(d.cor) || 0, cn: Number(d.cn) || 0 });
   });
   (localArc.days || []).forEach(function(d) {
     if (!d || !d.d) return;
-    var o = dmap.get(d.d) || { d: d.d, n: 0, sec: 0 };
-    dmap.set(d.d, { d: d.d, n: Math.max(o.n, Number(d.n) || 0), sec: Math.max(o.sec, Number(d.sec) || 0) });
+    var o = dmap.get(d.d) || { d: d.d, n: 0, sec: 0, cor: 0, cn: 0 };
+    dmap.set(d.d, { d: d.d, n: Math.max(o.n, Number(d.n) || 0), sec: Math.max(o.sec, Number(d.sec) || 0),
+                    cor: Math.max(o.cor || 0, Number(d.cor) || 0), cn: Math.max(o.cn || 0, Number(d.cn) || 0) });
   });
   out.days = [...dmap.values()];
 
@@ -4842,6 +4969,14 @@ function archiveMerge(localArc, remoteArc) {
   out.meta.bestStreak = Math.max(
     Number((localArc.meta || {}).bestStreak) || 0,
     Number((remoteArc.meta || {}).bestStreak) || 0);
+  // v2.1.2：模考历史按 id 取并集，再按时间倒序留最近 20 次（newer 独大的那份会丢另一台设备的记录）
+  var ehMap = new Map();
+  [].concat((remoteArc.meta && Array.isArray(remoteArc.meta.examHistory)) ? remoteArc.meta.examHistory : [],
+            (localArc.meta && Array.isArray(localArc.meta.examHistory)) ? localArc.meta.examHistory : []).forEach(function(h) {
+    if (h && h.id && Array.isArray(h.items) && !ehMap.has(h.id)) ehMap.set(h.id, h);
+  });
+  if (ehMap.size) out.meta.examHistory = [...ehMap.values()].sort(function(a, b) { return (b.ts || 0) - (a.ts || 0); }).slice(0, 20);
+  else delete out.meta.examHistory;
   out.achv = Object.assign({}, remoteArc.achv || {}, localArc.achv || {});
   var lt = (localArc.last && localArc.last.ts) || 0;
   var rt = (remoteArc.last && remoteArc.last.ts) || 0;
@@ -4862,7 +4997,8 @@ async function archiveApply(arc) {
       var d = arc.days[k];
       if (!d || !d.d) continue;
       DAYS[d.d] = Number(d.n) || 0;
-      await dbPut('days', d);
+      DAYACC[d.d] = { cor: Number(d.cor) || 0, cn: Number(d.cn) || 0 };
+      await dbPut('days', { d: d.d, n: Number(d.n) || 0, sec: Number(d.sec) || 0, cor: Number(d.cor) || 0, cn: Number(d.cn) || 0 });
     }
     var mk = Object.keys(arc.meta || {});
     for (var m = 0; m < mk.length; m++) {
