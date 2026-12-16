@@ -84,6 +84,9 @@ button[disabled]{cursor:not-allowed;color:var(--text-3);background:var(--surface
 }
 .nav a svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .nav a.on{color:var(--text);font-weight:700;background:var(--surface-2)}
+/* L2 复核修复（键盘遮挡）：软键盘弹出、视口被 adjustResize 压矮时隐藏底部导航，
+   避免固定定位的导航条压住聚焦的输入框（问答作答框 / 笔记框 / 表单） */
+html.kb-open .nav{display:none}
 
 /* ---------- 卡片 / 通用 ---------- */
 .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-m)}
@@ -1392,7 +1395,7 @@ function checkAchievements() {
 }
 
   /* ==================== App 内自动更新（2026-12-09） ==================== */
-var APP_VERSION = '2.1';   // 每次发版改这里
+var APP_VERSION = '2.1.1';   // 每次发版改这里
   var UPDATE_URL = 'https://nanmount-r-ain.cn/quiz/app/version.json';
   var REPO_URL = 'https://github.com/Sunney-fly/shuati';          // 开源源码 / 更新日志
   var FEEDBACK_URL = 'https://nanmount-r-ain.cn/quiz/feedback.html?v=' + encodeURIComponent(APP_VERSION);  // 意见与需求
@@ -5439,6 +5442,46 @@ boot();
   obs.observe(document.body, { childList: true, subtree: true });
   setTimeout(function () { decorateQuiz(); focusExplain(); decorateWrongActions(); }, 400);
 })();
+
+/* ---------- L2 复核修复 ①：键盘遮挡 ----------
+   页面 windowSoftInputMode=adjustResize：输入法弹出时 window.innerHeight 变小。
+   判据 = 正聚焦在可编辑控件 且 视口比键盘未弹出时的基线矮 120px 以上。
+   成立时给 <html> 加 kb-open（CSS 隐藏 .nav），键盘收起 / 失焦后移除。
+   基线只在「非键盘态」更新，不会把压矮后的高度误当基线。 */
+(function () {
+  var root = document.documentElement;
+  var base = window.innerHeight;
+  function editing() {
+    var a = document.activeElement;
+    return !!(a && (/^(INPUT|TEXTAREA)$/.test(a.tagName) || a.isContentEditable) && !a.readOnly && !a.disabled);
+  }
+  function syncKb() {
+    var h = window.innerHeight;
+    var kb = editing() && (base - h) > 120;
+    if (!kb) base = h;
+    root.classList.toggle('kb-open', kb);
+  }
+  window.addEventListener('resize', syncKb);
+  document.addEventListener('focusin', function () { setTimeout(syncKb, 250); });
+  document.addEventListener('focusout', function () { setTimeout(syncKb, 250); });
+  syncKb();
+})();
+
+/* ---------- L2 复核修复 ②：返回键先关弹层 ----------
+   MainActivity.onBackPressed 先调用 window.__l2Back()；
+   返回 true = 页面已消费这次返回（点弹层自己的取消/关闭按钮，走原有收尾逻辑），
+   返回 false = 页面无弹层，原生继续 webView.goBack() / 退出。 */
+window.__l2Back = function () {
+  var masks = document.querySelectorAll('.modal-mask, .onb-mask');
+  var CANCEL = '[data-r="0"], [data-share-close], [data-up-cancel], [data-upd="skip"], [data-onb="skip"], [data-onb="prev"], [data-scope-close], [data-cat-close], [data-enc-close], [data-fold-close]';
+  for (var i = masks.length - 1; i >= 0; i--) {
+    var m = masks[i];
+    if (typeof _progEl !== 'undefined' && m === _progEl) continue; /* 导入/上传进度遮罩不可被返回取消 */
+    var btn = m.querySelector(CANCEL) || m.querySelector('.modal-btns .btn.ghost');
+    if (btn) { btn.click(); return true; }
+  }
+  return false;
+};
 
 </script>
 <script src="docx-parser.js"></script>

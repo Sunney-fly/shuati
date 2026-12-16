@@ -293,10 +293,30 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
+        if (webView == null) {
+            super.onBackPressed();
             return;
         }
+        final WebView wv = webView;
+        // L2 复核修复：先问页面有没有弹层要关（window.__l2Back 返回 "1" = 已消费本次返回）。
+        // 弹层自己的取消/关闭按钮被点击，走原有收尾逻辑；没有弹层才按原行为后退/退出。
+        wv.evaluateJavascript(
+                "(function(){try{return (window.__l2Back && window.__l2Back()) ? '1' : '0';}catch(e){return '0';}})()",
+                new ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String value) {
+                        if ("\"1\"".equals(value)) return;
+                        if (wv.canGoBack()) {
+                            wv.goBack();
+                            return;
+                        }
+                        systemBack();
+                    }
+                });
+    }
+
+    /** 交给系统默认返回处理（Activity 退到后台）；供异步 JS 回调里调用。 */
+    private void systemBack() {
         super.onBackPressed();
     }
 
