@@ -1,7 +1,7 @@
 /* 刷题 · Service Worker
    策略：预缓存应用壳 → 缓存优先（命中即刻返回，同时后台静默更新）→ 断网回退 index.html
    改了 index.html / sw.js 后，把 VERSION 号 +1 再刷新一次，旧缓存才会被清掉。 */
-const VERSION = 'shuati-v12';
+const VERSION = 'shuati-v13';
 const SHELL = [
   './',
   './index.html',

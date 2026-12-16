@@ -718,6 +718,7 @@ let QIDX = [];              // 题库索引（id+分类+难度，轻量）
 let QM = new Map();         // id -> question（只装当前窗口，按需加载）
 let R = new Map();          // id -> {id,right,wrong,last,inWrong,ts}
 let DAYS = {};              // 'YYYY-MM-DD' -> 答题次数
+let DAYSEC = {};            // v2.1.3：'YYYY-MM-DD' -> 学习秒数（近 30 天 / 4 周趋势）
 let DAYACC = {};            // v2.1.2：'YYYY-MM-DD' -> { cor: 答对数, cn: 计入正确率的作答数 }（老数据没有 cn → 不显示当日正确率）
 let META = {};              // {last, autoseed, ...}
 const S = {
@@ -1396,7 +1397,7 @@ function checkAchievements() {
 }
 
   /* ==================== App 内自动更新（2026-12-09） ==================== */
-var APP_VERSION = '2.1.2';   // 每次发版改这里
+var APP_VERSION = '2.1.3';   // 每次发版改这里
   var UPDATE_URL = 'https://nanmount-r-ain.cn/quiz/app/version.json';
   var REPO_URL = 'https://github.com/Sunney-fly/shuati';          // 开源源码 / 更新日志
   var FEEDBACK_URL = 'https://nanmount-r-ain.cn/quiz/feedback.html?v=' + encodeURIComponent(APP_VERSION);  // 意见与需求
@@ -1489,6 +1490,7 @@ async function boot() {
     QM = new Map();   // 正文按需加载，启动不读
     R = new Map(rs.map(r => [r.id, r]));
     DAYS = Object.fromEntries(ds.map(d => [d.d, d.n]));
+    DAYSEC = Object.fromEntries(ds.map(d => [d.d, Number(d.sec) || 0]));
     DAYACC = Object.fromEntries(ds.map(d => [d.d, { cor: Number(d.cor) || 0, cn: Number(d.cn) || 0 }]));
     META = Object.fromEntries(ms.map(m => [m.k, m.v]));
   } catch (e) {
@@ -2066,6 +2068,7 @@ function updateDay(d, fn) {
                   cor: (cur && Number(cur.cor)) || 0, cn: (cur && Number(cur.cn)) || 0 };
       fn(rec);
       DAYS[d] = rec.n;
+      DAYSEC[d] = rec.sec;
       DAYACC[d] = { cor: rec.cor, cn: rec.cn };
       await dbPut('days', { d: d, n: rec.n, sec: rec.sec, cor: rec.cor, cn: rec.cn });
       return rec;
@@ -2118,6 +2121,45 @@ function lastNDays(n) {
   }
   return out;
 }
+// v2.1.3：掌握度分布。rev = 按间隔复习连续答对的轮次（答错归 0）。
+function masteryStats() {
+  const m = { fresh: 0, weak: 0, learn: 0, firm: 0, master: 0 };
+  for (const x of QIDX) {
+    const r = R.get(x.id);
+    if (!r || !r.ts) { m.fresh++; continue; }
+    const rev = Number(r.rev) || 0;
+    if (r.inWrong) m.weak++;
+    else if (rev >= 4) m.master++;
+    else if (rev >= 2) m.firm++;
+    else if (rev >= 1 || (Number(r.right) || 0) > 0) m.learn++;
+    else m.weak++;
+  }
+  return m;
+}
+// v2.1.3：近 30 天 & 最近 28 天按 7 天一段（4 周对比）；学习秒数来自 DAYSEC。
+function trend30() {
+  const range = lastNDays(30);
+  const sum = { n: 0, sec: 0, cor: 0, cn: 0, active: 0 };
+  range.forEach(function(d) {
+    const a = DAYACC[d.k] || { cor: 0, cn: 0 };
+    const sec = Number(DAYSEC[d.k]) || 0;
+    sum.n += d.n || 0; sum.sec += sec; sum.cor += a.cor || 0; sum.cn += a.cn || 0;
+    if ((d.n || 0) > 0 || sec > 0 || (a.cn || 0) > 0) sum.active++;
+  });
+  const d28 = range.slice(2);   // 最近 28 天 = 4 个连续 7 天窗口
+  const labels = ['前 22–28 天', '前 15–21 天', '前 8–14 天', '最近 7 天'];
+  const weeks = labels.map(function(label, wi) {
+    const chunk = d28.slice(wi * 7, wi * 7 + 7);
+    let n = 0, sec = 0, cor = 0, cn = 0;
+    chunk.forEach(function(d) {
+      const a = DAYACC[d.k] || { cor: 0, cn: 0 };
+      n += d.n || 0; sec += Number(DAYSEC[d.k]) || 0; cor += a.cor || 0; cn += a.cn || 0;
+    });
+    return { label: label, from: chunk[0].k.slice(5).replace('-', '/'), to: chunk[6].k.slice(5).replace('-', '/'),
+             n: n, sec: sec, cor: cor, cn: cn };
+  });
+  return { sum: sum, weeks: weeks };
+}
 function streakDays() {
   let n = 0; const d = new Date();
   if (!DAYS[dayKey(d)]) d.setDate(d.getDate() - 1);
@@ -2137,7 +2179,8 @@ function dueReview() {
   var have = new Set(QIDX.map(function(x) { return x.id; }));
   return [...R.values()].filter(function(r) {
     // v1.9（M-18 顺手）：不依赖 QM 窗口，否则重启后到期复习永远为空
-    return r.inWrong && r.nextRev && r.nextRev <= now && have.has(r.id);
+    // v2.1.3：到期复习覆盖所有已排期的题（不只仍在错题本的）；答对的题也按间隔回来
+    return r.nextRev && r.nextRev <= now && have.has(r.id);
   });
 }
 function revLabel(r) {
@@ -2175,7 +2218,8 @@ function viewHome() {
   const samples = sampleQCount();
   const own = ownQCount();
   const goal = dailyGoal(), done = todayDone(), pctv = Math.min(100, Math.round(done / goal * 100));
-  const due = dueReview();   // v2.1.2：首页直接显示今天到期要复习的错题
+  const due = dueReview();   // v2.1.3：所有到期题（含已移出错题本的）
+  const dueWrong = due.filter(function(r) { return r.inWrong; }).length;
   const hit = done >= goal;
   const rate = o.att ? pct(o.cor, o.att) : '—';
   // 纯新用户（只有示例题）→ 唯一实心主按钮「导入我的题库」；已有自己的题库 → 「继续刷题」。
@@ -2245,7 +2289,7 @@ function viewHome() {
       <div class="daily-bar"><i style="width:${pctv}%"></i></div>
       <div class="daily-f"><span class="hint">${hit ? '今日目标已达成' : '还差 ' + (goal - done) + ' 题'}</span><button class="linkbtn" data-act="goal-edit">改目标</button></div>
     </div>
-    ${due.length ? `<div class="card due-card home-due"><div><b>今天该复习 ${due.length} 题</b><div class="hint">到期错题 · 1 / 2 / 4 / 7 / 15 / 30 天间隔</div></div><button class="btn sm primary" data-act="rev-run">开始复习</button></div>` : ''}
+    ${due.length ? `<div class="card due-card home-due"><div><b>今天该复习 ${due.length} 题</b><div class="hint">全部到期题（错题 ${dueWrong} 道）· 1 / 2 / 4 / 7 / 15 / 30 天间隔</div></div><button class="btn sm primary" data-act="rev-run">开始复习</button></div>` : ''}
     ${importCard}
     ${resume}
     ${QIDX.length ? `<div class="cta-wrap"><button class="btn ${own ? 'primary' : ''} btn-hero" data-act="start-all">${startLabel}</button></div>` : ''}
@@ -2367,6 +2411,7 @@ function viewSummary() {
 function viewWrong() {
   const list = wrongList();
   const due = dueReview();
+  const dueWrong = due.filter(function(r) { return r.inWrong; }).length;
   // v2.0（XC-03 配套）：正文按需补载，载完再渲染一次。错题本以 QIDX 为准，不因 QM 窗口变化而少算。
   const missing = list.filter(r => !QM.has(r.id)).map(r => r.id);
   if (missing.length) {
@@ -2377,7 +2422,7 @@ function viewWrong() {
     }, 0);
   }
   const dueBox = due.length ? `<div class="card due-card">
-      <div><b>今天该复习 ${due.length} 题</b><div class="hint">按 1 / 2 / 4 / 7 / 15 / 30 天间隔</div></div>
+      <div><b>今天该复习 ${due.length} 题</b><div class="hint">全部到期题（错题 ${dueWrong} 道）· 按 1 / 2 / 4 / 7 / 15 / 30 天间隔</div></div>
       <button class="btn sm primary" data-act="rev-run">开始复习</button>
     </div>` : '';
   const runAll = list.length
@@ -2734,6 +2779,14 @@ function viewStats() {
     var sc = h.total ? Math.round(h.right / h.total * 100) : 0;
     return `<div class="row" style="align-items:center"><span class="k">${when} · ${Number(h.total) || 0} 题 · ${sc} 分</span><span class="v"><button class="btn sm ghost" data-act="exam-hist" data-id="${esc(h.id)}">回看</button></span></div>`;
   }).join('') : '<p class="hint" style="margin:0">还没有模考记录。完成一次模拟考试后，这里可以回看成绩与每题答案。</p>';
+  // v2.1.3：掌握度分布 + 近 30 天 / 4 周趋势
+  const ms = masteryStats();
+  const tr = trend30();
+  const trendMins = Math.round(tr.sum.sec / 60);
+  const trendRows = tr.weeks.map(function(w) {
+    const mins = Math.round(w.sec / 60);
+    return `<tr><td>${w.label}<div class="hint">${w.from}–${w.to}</div></td><td class="r">${w.n}</td><td class="r">${w.sec ? (mins || '<1') + ' 分' : '—'}</td><td class="r">${w.cn ? pct(w.cor, w.cn) : '—'}</td></tr>`;
+  }).reverse().join('');
   return `<div class="view">
     <div class="page-h"><h1>进度</h1><span class="sub">本地统计</span></div>
     <div class="kpi-strip" aria-label="关键数字">
@@ -2751,6 +2804,28 @@ function viewStats() {
     <div class="card" style="padding:14px 0 4px;overflow:hidden">
       <div class="sec-h" style="padding:0 14px"><b>近 7 天正确率</b><span class="hint">每日作答</span></div>
       ${accDays.length ? `<table class="tbl"><tr><th>日期</th><th class="r">作答</th><th class="r">正确率</th></tr>${accDays.map(d => `<tr><td>${esc(d.label)}</td><td class="r">${d.cn}</td><td class="r"><span class="mini-bar"><i style="width:${d.pct}%"></i></span>${d.pct}%</td></tr>`).join('')}</table>` : '<p class="hint" style="padding:0 14px 10px;margin:0">还没有可统计的数据，再答几题就能看到每天的正确率。</p>'}
+    </div>
+    <div class="card pad">
+      <div class="sec-h"><b>掌握度</b><span class="hint">按连续答对与复习进度</span></div>
+      <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px;text-align:center;font-variant-numeric:tabular-nums">
+        <div><b style="font-size:var(--fs-lg)">${ms.master}</b><div class="hint">已掌握</div></div>
+        <div><b style="font-size:var(--fs-lg)">${ms.firm}</b><div class="hint">熟悉</div></div>
+        <div><b style="font-size:var(--fs-lg)">${ms.learn}</b><div class="hint">入门</div></div>
+        <div><b style="font-size:var(--fs-lg)">${ms.weak}</b><div class="hint">待巩固</div></div>
+        <div><b style="font-size:var(--fs-lg)">${ms.fresh}</b><div class="hint">未练</div></div>
+      </div>
+      <p class="hint" style="margin:10px 0 0">连续答对 1 次入门、2–3 次熟悉、4 次及以上已掌握；答错重置为待巩固。</p>
+    </div>
+    <div class="card" style="padding:14px 0 4px;overflow:hidden">
+      <div class="sec-h" style="padding:0 14px"><b>近 30 天</b><span class="hint">有记录 ${tr.sum.active} 天</span></div>
+      <div class="stats" style="margin:0 14px 12px" aria-label="近 30 天汇总">
+        <div><b>${tr.sum.n}</b><span>作答次数</span></div>
+        <div><b>${trendMins}</b><span>学习分钟</span></div>
+        <div><b>${tr.sum.cn ? pct(tr.sum.cor, tr.sum.cn) : '—'}</b><span>正确率</span></div>
+      </div>
+      <div class="sec-h" style="padding:0 14px"><b>4 周对比</b><span class="hint">每 7 天一段</span></div>
+      ${tr.sum.active ? `<table class="tbl"><tr><th>时段</th><th class="r">作答</th><th class="r">学习</th><th class="r">正确率</th></tr>${trendRows}</table>` : '<p class="hint" style="padding:0 14px 10px;margin:0">最近 30 天还没有学习记录。</p>'}
+      <p class="hint" style="padding:0 14px 10px;margin:0">正确率只统计 v2.1.2 起有每日对错记录的作答；更早的数据只有作答量和学习时长。</p>
     </div>
     ${cats.length ? `<div class="card" style="padding:14px 0 4px;overflow:hidden">
       <div class="sec-h" style="padding:0 14px"><b>分类正确率</b><span class="hint">按题量排序</span></div>
@@ -3693,6 +3768,7 @@ async function restoreAll(file) {
   QM.clear();
   R = new Map(rs.map(r => [r.id, r]));
   DAYS = Object.fromEntries(days.map(d => [d.d, d.n]));
+  DAYSEC = Object.fromEntries(days.map(d => [d.d, d.sec || 0]));
   DAYACC = Object.fromEntries(days.map(d => [d.d, { cor: d.cor || 0, cn: d.cn || 0 }]));
   META = Object.fromEntries(meta.map(m => [m.k, m.v]));
   S.examHistOpen = null;
@@ -4503,7 +4579,7 @@ async function onClick(e) {
     void setWrongSort(el.dataset.v).then(() => { render(); });
     return;
   }
-  if (act === 'rev-run') { var ids = dueReview().map(function(r){return r.id;}); void start(null, ids, { to: 'wrong', label: '到期复习' }); return; }
+  if (act === 'rev-run') { var ids = dueReview().map(function(r){return r.id;}); void start(null, ids, { to: 'home', label: '到期复习' }); return; }
   if (act === 'wrong-run') {
     const ids = [...R.values()].filter(r => r.inWrong).map(r => r.id);
     void start(null, ids, { to: 'wrong', label: '错题重刷' });
@@ -4523,7 +4599,7 @@ async function onClick(e) {
       await dbClear(['records', 'days']);
       await dbPut('meta', { k: 'last', v: null });
       await dbPut('meta', { k: 'examHistory', v: [] });
-      R = new Map(); DAYS = {}; DAYACC = {}; META.last = null; META.examHistory = [];
+      R = new Map(); DAYS = {}; DAYSEC = {}; DAYACC = {}; META.last = null; META.examHistory = [];
       toast('学习记录已清空');
       render();
     })();
@@ -4997,6 +5073,7 @@ async function archiveApply(arc) {
       var d = arc.days[k];
       if (!d || !d.d) continue;
       DAYS[d.d] = Number(d.n) || 0;
+      DAYSEC[d.d] = Number(d.sec) || 0;
       DAYACC[d.d] = { cor: Number(d.cor) || 0, cn: Number(d.cn) || 0 };
       await dbPut('days', { d: d.d, n: Number(d.n) || 0, sec: Number(d.sec) || 0, cor: Number(d.cor) || 0, cn: Number(d.cn) || 0 });
     }
