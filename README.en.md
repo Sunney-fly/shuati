@@ -4,7 +4,7 @@ Import your own question bank (one JSON object per line) and practice offline: s
 true-false, short answer and coding questions; wrong-answer book, progress stats, per-subject management,
 optional cloud backup with 8-character share codes, and in-app updates.
 
-- Download (Android 7.0+): <https://nanmount-r-ain.cn/quiz/app/shuati-2.4.3.apk>
+- Download (Android 7.0+): <https://nanmount-r-ain.cn/quiz/app/shuati-2.4.6.apk>
 - Feedback: <https://nanmount-r-ain.cn/quiz/feedback.html> or GitHub Issues
 - License: MIT
 

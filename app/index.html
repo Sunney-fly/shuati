@@ -1181,21 +1181,30 @@ function clearAccount() {
   } catch (e) {}
   accountSetToken('');                          // 内存 + sessionStorage 一起清
 }
-async function accountRegister(user, pass) {
-  var res = await fetch('https://nanmount-r-ain.cn/quiz/register', {
+var AUTH_PENDING = false;
+async function _authPost(path, payload) {
+  // v2.4.5：非 2xx 也读取服务端的 err，不再把「账号已存在 / 密码错误」变成网络错误 HTTP 400
+  var res = await fetch('https://nanmount-r-ain.cn' + path, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ user: user, pass: pass })
+    body: JSON.stringify(payload)
   });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  return await res.json();
+  var data = null;
+  try { data = await res.json(); } catch (e) {}
+  if (data && typeof data === 'object') {
+    if (!res.ok) {
+      data.ok = false;
+      if (!data.err) data.err = '服务器返回异常（HTTP ' + res.status + '）';
+    }
+    return data;
+  }
+  if (!res.ok) return { ok: false, err: '服务器返回异常（HTTP ' + res.status + '）' };
+  return { ok: false, err: '服务器返回内容无法识别，请稍后重试' };
+}
+async function accountRegister(user, pass) {
+  return await _authPost('/quiz/register', { user: user, pass: pass });
 }
 async function accountLogin(user, pass) {
-  var res = await fetch('https://nanmount-r-ain.cn/quiz/login', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ user: user, pass: pass, device: deviceId() })
-  });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  return await res.json();
+  return await _authPost('/quiz/login', { user: user, pass: pass, device: deviceId() });
 }
 // v1.8：启动时用已有会话向 /quiz/me 刷新一次解密口令（白名单账号在口令轮换后自动拿到新口令）
 async function refreshAccountPw() {
@@ -1461,7 +1470,7 @@ function checkAchievements() {
 }
 
   /* ==================== App 内自动更新（2026-12-09） ==================== */
-var APP_VERSION = '2.4.3';   // 每次发版改这里
+var APP_VERSION = '2.4.6';   // 每次发版改这里
   var UPDATE_URL = 'https://nanmount-r-ain.cn/quiz/app/version.json';
   var REPO_URL = 'https://github.com/Sunney-fly/shuati';          // 开源源码 / 更新日志
   var FEEDBACK_URL = 'https://nanmount-r-ain.cn/quiz/feedback.html?v=' + encodeURIComponent(APP_VERSION);  // 意见与需求
@@ -2418,10 +2427,11 @@ function viewHome() {
   const rate = o.att ? pct(o.cor, o.att) : '—';
   // 纯新用户（只有示例题）→ 唯一实心主按钮「导入我的题库」；已有自己的题库 → 「继续刷题」。
   const importCard = own ? '' : `<div class="card pad hero-import">
-      <div class="empty-h">先把你的题库放进来</div>
-      <p class="hint">老师的 Word（.docx）、一行一个 JSON 的 .jsonl / .json / .txt 都能直接导入。${samples ? '现在是 ' + samples + ' 道示例题，导入之后可以在「我的 → 数据与备份」里一键移除。' : ''}</p>
+      <div class="empty-h">先试示例题，或导入你的题库</div>
+      <p class="hint">${samples ? '已准备 ' + samples + ' 道示例题，可以直接开始。' : ''}老师给的 Word（.docx）、一行一个 JSON 的 .jsonl / .json / .txt 都能导入；导入后可在「我的 → 数据与备份」一键移除示例题。</p>
       <button class="btn primary btn-hero" data-act="import">导入我的题库</button>
       <button class="btn ghost" data-act="docx-pick-home">从 Word 导入（.docx）</button>
+      <a class="btn ghost" href="#/me/import">粘贴文本 / 更多导入方式</a>
       <input type="file" id="docx-file-home" accept=".docx,.txt,.md" hidden />
     </div>`;
   let resume = '';
@@ -2443,9 +2453,11 @@ function viewHome() {
     : '';
   const sc = practiceScope();
   const un = sc.filter(function(q) { var r = R.get(q.id); return !r || !r.ts; }).length;
+  const sampleLeft = QIDX.filter(function(x) { var r = R.get(x.id); return isSampleQ(x) && !(r && r.ts); }).length;
   const startLabel = own
     ? `继续刷题 · ${esc(practiceLabel())} · ${un || sc.length} 题待做`
-    : `先试示例题 · ${samples || QIDX.length} 道`;
+    : (sampleLeft === 0 && samples ? `再刷一轮示例题 · ${samples} 道`
+      : (samples - sampleLeft > 0 ? `继续试示例题 · 还剩 ${sampleLeft} 道` : `先试示例题 · ${samples || QIDX.length} 道`));
   const extra = QIDX.length ? `<details class="fold"><summary>更多刷题方式</summary>
       <div class="stack">
         <button class="btn ghost" data-act="quick5">快速刷 5 题（碎片时间）</button>
@@ -2473,7 +2485,7 @@ function viewHome() {
     </details>` : ''}
     ${cats.length ? `<details class="fold" data-native><summary>按分类刷题 · ${cats.length} 个分类</summary>${catRows}</details>` : ''}` : '';
   return `<div class="view">
-    <div class="page-h has-new"><h1>练习</h1><span class="ph-r"><span class="sub">登录后 · 离线可用</span><a class="btn btn-new" href="#/edit" aria-label="新建题目"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建</a></span></div>
+    <div class="page-h has-new"><h1>练习</h1><span class="ph-r"><span class="sub">${accountToken() ? '已登录 · 离线可用' : '登录后 · 离线可用'}</span><a class="btn btn-new" href="#/edit" aria-label="新建题目"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建</a></span></div>
     <div class="stats-strip" aria-label="学习概览">
       <div><b>${done}<i>/${goal}</i></b><span>今日目标</span></div>
       <div><b>${streakDays()}<i>天</i></b><span>连续天数</span></div>
@@ -2488,6 +2500,7 @@ function viewHome() {
     ${importCard}
     ${resume}
     ${QIDX.length ? `<div class="cta-wrap"><button class="btn ${own ? 'primary' : ''} btn-hero" data-act="start-all">${startLabel}</button></div>` : ''}
+    ${accountToken() ? `<a class="card pad" data-home-public="1" href="#/me/cloud" style="display:flex;align-items:center;justify-content:space-between;gap:12px;text-decoration:none;color:inherit;margin-top:10px;padding-top:12px;padding-bottom:12px"><span><b style="display:block;font-size:var(--fs-sm)">公开加密题库已解锁</b><span class="hint">14 个公开分类 · 41,608 题（技术版 29,476 题）</span></span><span style="color:var(--accent-ink);font-weight:600;white-space:nowrap">去下载 ›</span></a>` : ''}
     ${extra}
     ${QIDX.length ? '' : `<div class="card pad empty"><div class="empty-h">题库还是空的</div><p class="empty-b">导入自己的题库后就能开始刷题。</p></div>`}
   </div>`;
@@ -3195,11 +3208,11 @@ function viewActivate() {
       <input class="inp" id="acct-user" placeholder="账号（2-32 个字符）" autocomplete="username" value="${esc(accountUser())}" style="margin-bottom:8px" />
       <input class="inp" id="acct-pass" type="password" placeholder="密码（至少 6 位）" autocomplete="current-password" style="margin-bottom:8px" />
       <div class="btn-row" style="margin-top:4px">
-        <button class="btn primary" data-act="acct-login" style="flex:2">登录</button>
-        <button class="btn ghost" data-act="acct-register" style="flex:1">注册</button>
+        <button class="btn primary" data-act="acct-login" style="flex:1.7">登录</button>
+        <button class="btn ghost" data-act="acct-register" style="flex:1.3">注册并登录</button>
       </div>
-      <div id="acct-msg" class="hint" style="margin-top:10px;text-align:center;min-height:20px"></div>
-      <p class="hint" style="margin:0">第一次使用？输入想要的账号和密码（至少 6 位），点「注册」；已有账号直接点「登录」。登录后可直接下载公开加密题库，并用自己的云端题库与学习档案同步。</p>
+      <div id="acct-msg" class="hint" role="status" aria-live="polite" style="margin-top:10px;text-align:center;min-height:20px"></div>
+      <p class="hint" style="margin:0">第一次使用？填好账号（2–32 个字符）和密码（至少 6 位），点「注册并登录」；已有账号直接点「登录」。登录后可直接下载公开加密题库，并同步自己的云端题库与学习档案。</p>
     </div>
     <p class="gate-foot">本应用需登录账号后使用；未登录不能进入刷题、题库与设置。</p>
   </div>`;
@@ -3657,13 +3670,21 @@ function viewMeImport() {
     ${meHead('导入导出')}
     <div class="card pad">
       <div class="subhead">导入题库</div>
-      <p class="hint" style="margin:0 0 10px">导入题库只加新题；合并导入会对同 id 的旧题直接覆盖。支持 JSONL / JSON / TXT / CSV（可先导出 CSV 模板）；Word 支持 .docx / .txt / .md。</p>
+      <p class="hint" style="margin:0 0 10px">导入题库只加新题；合并导入会对同 id 的旧题直接覆盖。支持 JSONL / JSON / TXT / CSV（导出的 CSV 可当模板）；Word 支持 .docx / .txt / .md。</p>
       <div class="stack">
         <button class="btn primary" data-act="import">导入题库（JSONL / JSON / TXT / CSV）</button>
         <button class="btn" data-act="merge">合并导入（同 id 覆盖）</button>
         <button class="btn" data-act="docx-pick-home">从 Word 批量导入（.docx）</button>
         <input type="file" id="docx-file-home" accept=".docx,.txt,.md" hidden />
       </div>
+      <details class="fold" style="margin-top:10px"><summary>不知道 Word / 文本怎么整理？查看格式提示</summary>
+        <p class="hint" style="margin:8px 0">按题整理的 Word 可直接点上面的「从 Word 批量导入」。其他笔记可以先复制下面的提示词给 AI，让它整理成统一格式，再保存为 .docx / .txt 导入；JSONL 每行一条的示例见下方「粘贴文本导入」输入框提示。</p>
+        <button class="btn sm ghost" data-act="show-format" style="width:100%">显示 / 收起「给 AI 的整理提示」</button>
+        <div id="format-box" style="display:none;margin-top:10px">
+          <pre class="fmt-pre" id="format-text">${esc(Q_FORMAT)}</pre>
+          <button class="btn sm" data-act="copy-format" style="margin-top:8px;width:100%">复制这段提示词</button>
+        </div>
+      </details>
     </div>
     <div class="card pad">
       <div class="subhead">粘贴文本导入</div>
@@ -3740,7 +3761,7 @@ function viewMeCloud() {
     </div>`;
   const serverBox = `<div class="card pad">
       <div class="sec-h"><b>公开加密题库</b><span class="hint">登录后自动解锁</span></div>
-      <p class="hint" style="margin:0 0 10px">登录后可直接下载；只包含公开分类，个人题库不在下载范围。题库在本地解密后导入。</p>
+      <p class="hint" style="margin:0 0 10px">登录后可直接下载，不需要激活码。技术版 29,476 题（不含时政、考研政治）；全量 41,608 题（14 个公开分类）。只包含公开分类，个人题库不在下载范围；题库在本地解密后导入。</p>
       <div class="stack">
         <button class="btn" data-act="enc-dl">下载公开加密题库（技术版）</button>
         <button class="btn" data-act="enc-full">下载全部公开题库（41,608 题）</button>
@@ -3764,8 +3785,8 @@ function viewMeCloud() {
   return `<div class="view">
     ${meHead('云端题库')}
     ${offlineNotice()}
-    ${cloudBox}
     ${serverBox}
+    ${cloudBox}
   </div>`;
 }
 
@@ -4713,8 +4734,26 @@ async function onClick(e) {
     var am = document.getElementById('acct-msg');
     var aUser = au ? au.value.trim() : '';
     var aPass = ap ? ap.value : '';
-    if (!aUser || !aPass) { if (am) am.textContent = '账号和密码都要填'; return; }
-    if (am) am.textContent = act === 'acct-register' ? '注册中...' : '登录中...';
+    if (AUTH_PENDING) return;
+    if (!aUser) { if (am) am.textContent = '请先填写账号'; if (au) au.focus(); return; }
+    if (aUser.length < 2 || aUser.length > 32) { if (am) am.textContent = '账号需要 2–32 个字符'; if (au) au.focus(); return; }
+    if (!aPass) { if (am) am.textContent = '请先填写密码'; if (ap) ap.focus(); return; }
+    if (aPass.length < 6) { if (am) am.textContent = '密码至少 6 位'; if (ap) ap.focus(); return; }
+    AUTH_PENDING = true;
+    var lb = document.querySelector('[data-act="acct-login"]');
+    var rb = document.querySelector('[data-act="acct-register"]');
+    var curBtn = act === 'acct-register' ? rb : lb;
+    var origLabel = curBtn ? curBtn.textContent : '';
+    if (lb) lb.disabled = true;
+    if (rb) rb.disabled = true;
+    if (curBtn) curBtn.textContent = act === 'acct-register' ? '注册中…' : '登录中…';
+    function endAuth() {
+      AUTH_PENDING = false;
+      if (lb) lb.disabled = false;
+      if (rb) rb.disabled = false;
+      if (curBtn) curBtn.textContent = origLabel;
+    }
+    if (am) am.textContent = act === 'acct-register' ? '正在创建账号…' : '正在登录…';
     void (async function() {
       try {
         var r = act === 'acct-register' ? await accountRegister(aUser, aPass) : await accountLogin(aUser, aPass);
@@ -4725,12 +4764,16 @@ async function onClick(e) {
           try { localStorage.removeItem('shuati_local_mode'); localStorage.removeItem('shuati_try_mode'); } catch (e) {}
           if (am) am.textContent = '成功，正在进入...';
           S.manage.cloud = null;
-          setTimeout(function() { go('home'); toast('欢迎回来，' + nm); }, 500);
+          setTimeout(function() { AUTH_PENDING = false; go('home'); toast('欢迎回来，' + nm); }, 500);
         } else {
-          if (am) am.textContent = (r && r.err) || '失败';
+          endAuth();
+          if (am) am.textContent = (r && r.err) || (act === 'acct-register' ? '注册失败，请稍后重试' : '登录失败，请检查账号和密码');
         }
       } catch (e) {
-        if (am) am.textContent = '网络错误：' + (e && e.message ? e.message : e);
+        endAuth();
+        var em = (e && e.message) ? String(e.message) : '';
+        var isNet = (e && e.name === 'TypeError') || /Failed to fetch|NetworkError|Load failed|network/i.test(em);
+        if (am) am.textContent = isNet ? '无法连接服务器，请检查网络后重试' : '登录失败，请稍后重试';
       }
     })();
     return;
@@ -5751,10 +5794,10 @@ boot();
 
   /* 新手浮层引导 */
   var STEPS = [
-    ['先把题库放进来', '右上角「＋ 新建」是新建单道题；导入题库在首页底部「导入 / 追加题库」按钮（空库时显示为「导入题库（qbank.jsonl）」）。导入后这里显示题目总数与分类。'],
-    ['每天点「继续刷题」', '按钮上的数字是「还没做过的题数」。做过的题不会再出现；题库补新题时，旧题也不会重复。'],
+    ['先准备题目：示例题或自己的题库', '已经为你准备了 30 道示例题，直接点「先试示例题」就能开始；想刷自己的题，点「导入我的题库」，支持 Word（.docx）、JSONL、JSON、TXT。公开加密题库在「我的 → 云端题库」，登录后可直接下载。'],
+    ['点首页大按钮开始刷题', '大按钮会按当前题库和题型开始；按钮上的数字是「还没做过的题数」，做过的题不会重复出现。中途离开后，可用首页「上次停在…」卡片接着做。'],
     ['答题与判分', '选择题点选项即判分；问答/编程题自己对照解析，用「我答对了 / 我答错了」记录结果。'],
-    ['刷完看错题本', '做错的题会进「错题本」，可以只刷错题；「题库管理」里能改题、删题，底部「进度」里看能力雷达和统计。']
+    ['错题、进度与云端题库', '做错的题会自动进「错题本」，答对后移出；底部「进度」看正确率、连续天数与复习计划；「我的」里可以管理题库、备份、学习档案，以及下载公开加密题库。']
   ];
   var step = 0;
   function paint(mask) {

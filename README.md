@@ -2,7 +2,7 @@
 
 把「刷题」这件事做到没有多余的东西：**导入你自己的题库**，离线刷、看错题、看进度。没有广告，没有签到，不收集个人信息。
 
-- 下载（安卓）：<https://nanmount-r-ain.cn/quiz/app/shuati-2.4.3.apk>（官网 <https://nanmount-r-ain.cn/quiz/>）
+- 下载（安卓）：<https://nanmount-r-ain.cn/quiz/app/shuati-2.4.6.apk>（官网 <https://nanmount-r-ain.cn/quiz/>）
 - 提需求 / 报问题：<https://nanmount-r-ain.cn/quiz/feedback.html> 或 [GitHub Issues](https://github.com/Sunney-fly/shuati/issues/new/choose)
 - 许可证：[MIT](LICENSE)
 
@@ -42,10 +42,10 @@
 
 ## 快速开始（用编译好的 APK）
 
-1. 手机（Android 7.0+）打开 <https://nanmount-r-ain.cn/quiz/app/shuati-2.4.3.apk> 下载安装（首次需允许「安装未知应用」）。
+1. 手机（Android 7.0+）打开 <https://nanmount-r-ain.cn/quiz/app/shuati-2.4.6.apk> 下载安装（首次需允许「安装未知应用」）。
 2. 打开 App 先用免费账号**登录 / 注册**（必须登录后才能进入；只需用户名 + 密码）。
 3. 登录后可在首页「导入我的题库」导入自己的 JSONL / CSV / Word，或点「先试示例题 · 30 道」体验。
-4. 公开加密题库在登录后自动解锁：进入「我的 → 云端题库」直接下载，**不需要激活码**；作者个人题库不在公开范围（不包含鸿蒙、计组、Java 等个人分类），不可下载。
+4. 公开加密题库在登录后自动解锁：登录后首页有「公开加密题库已解锁」直达入口，也可进入「我的 → 云端题库」直接下载，**不需要激活码**；作者个人题库不在公开范围，不可下载。
 
 ## 题目格式
 
